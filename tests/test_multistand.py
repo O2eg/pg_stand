@@ -153,7 +153,9 @@ with project_operation(Path(sys.argv[1])):
         child.communicate(timeout=10)
 
 
-@pytest.mark.parametrize("collision", ["name", "port", "storage", "credentials", "network"])
+@pytest.mark.parametrize(
+    "collision", ["name", "port", "dynamic_port", "storage", "credentials", "network"]
+)
 def test_plan_rejects_foreign_resources_before_mutation(tmp_path, collision):
     config = configured(tmp_path)
     foreign = SimpleNamespace(name="foreign", attrs={}, status="running")
@@ -161,16 +163,17 @@ def test_plan_rejects_foreign_resources_before_mutation(tmp_path, collision):
     client.containers.list.return_value = [foreign]
     if collision == "name":
         foreign.name = config.primary.container_name
-    elif collision == "port":
+    elif collision in {"port", "dynamic_port"}:
+        endpoint = {"HostIp": "0.0.0.0", "HostPort": str(config.primary.published_port)}
         foreign.attrs = {
             "HostConfig": {
                 "PortBindings": {
-                    "5432/tcp": [
-                        {"HostIp": "0.0.0.0", "HostPort": str(config.primary.published_port)}
-                    ],
+                    "5432/tcp": [endpoint if collision == "port" else dict(endpoint, HostPort="")],
                 }
             }
         }
+        if collision == "dynamic_port":
+            foreign.attrs["NetworkSettings"] = {"Ports": {"5432/tcp": [endpoint]}}
     elif collision in {"storage", "credentials"}:
         source = (
             config.storage_root if collision == "storage" else tmp_path / ".pg_stand/credentials"

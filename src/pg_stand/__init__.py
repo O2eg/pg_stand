@@ -2,6 +2,6 @@
 
 from pg_stand.config import MANAGED_POSTGRES_PARAMETERS
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 
 __all__ = ["MANAGED_POSTGRES_PARAMETERS", "__version__"]

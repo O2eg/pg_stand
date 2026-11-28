@@ -132,12 +132,19 @@ class DockerResourceMixin:
             if container.status not in {"running", "restarting", "paused"}:
                 continue
             bindings = (container.attrs.get("HostConfig") or {}).get("PortBindings") or {}
+            active = (container.attrs.get("NetworkSettings") or {}).get("Ports") or {}
+            bindings = {
+                **bindings,
+                **{service: endpoints for service, endpoints in active.items() if endpoints},
+            }
             for service, endpoints in bindings.items():
                 if not service.endswith("/tcp"):
                     continue
                 for endpoint in endpoints or []:
                     address = endpoint.get("HostIp", "")
-                    port = int(endpoint["HostPort"])
+                    port = int(endpoint.get("HostPort") or 0)
+                    if not port:
+                        continue
                     if any(
                         port == desired_port
                         and (

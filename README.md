@@ -244,7 +244,7 @@ avoided; the runtime selects a compatible image family automatically.
 | 10 | bundled `Dockerfile.pg10` | Legacy WAL settings; execution kernel statistics |
 | 11–12 | bundled `Dockerfile.pg11-pg12` | Execution kernel statistics |
 | 13–17 | bundled `Dockerfile.pg13-pg17` | Execution and planning kernel statistics |
-| 18 | bundled `Dockerfile.pg18` | Planning statistics and the new official-image layout |
+| 18–19 | bundled `Dockerfile.pg18` | Planning statistics and the new official-image layout |
 
 Every managed image installs PgBouncer 1.26.1, `iproute2`, `lshw`, OpenSSH server, `procps`,
 `sysstat`, `util-linux`, plus the `pg_wait_sampling` and `pg_stat_kcache` packages. Every node

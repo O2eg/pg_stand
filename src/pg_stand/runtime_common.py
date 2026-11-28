@@ -230,7 +230,7 @@ def managed_dockerfile(version: int) -> tuple[str, str]:
         return "docker/Dockerfile.pg11-pg12", "pg11-pg12"
     if version <= 17:
         return "docker/Dockerfile.pg13-pg17", "pg13-pg17"
-    return "docker/Dockerfile.pg18", "pg18"
+    return "docker/Dockerfile.pg18", f"pg{version}"
 
 
 def postgres_parameter_file(parameters: dict[str, str]) -> str:

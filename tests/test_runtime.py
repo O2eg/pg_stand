@@ -485,6 +485,7 @@ def test_postgres_data_paths(version: int, pgdata: str, data_mount: str) -> None
         (13, "docker/Dockerfile.pg13-pg17", "pg13-pg17"),
         (17, "docker/Dockerfile.pg13-pg17", "pg13-pg17"),
         (18, "docker/Dockerfile.pg18", "pg18"),
+        (19, "docker/Dockerfile.pg18", "pg19"),
     ],
 )
 def test_managed_dockerfile_matrix(version: int, dockerfile: str, family: str) -> None:

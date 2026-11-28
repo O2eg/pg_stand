@@ -55,7 +55,7 @@ jobs:
         run: python -m pytest -q -p no:cacheprovider
 
       - name: Run Docker integration test
-        run: PG_STAND_BIN=pg-stand sh tests/integration_tls.sh
+        run: PG_STAND_BIN=pg-stand PG_STAND_POSTGRES_VERSION=19 sh tests/integration_tls.sh
 
       - name: Run independent stand integration test
         run: python tests/integration_multistand.py

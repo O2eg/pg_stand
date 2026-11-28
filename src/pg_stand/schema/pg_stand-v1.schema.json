@@ -54,7 +54,7 @@
       "additionalProperties": false,
       "required": ["version"],
       "properties": {
-        "version": {"type": "integer", "minimum": 10, "maximum": 18},
+        "version": {"type": "integer", "minimum": 10, "maximum": 19},
         "image": {"type": "string", "minLength": 1},
         "base_image": {"type": "string", "minLength": 1},
         "superuser": {"$ref": "#/$defs/identifier"},

@@ -20,7 +20,7 @@ from pg_stand.errors import ConfigError
 
 API_VERSION = "pg_stand/v1"
 KIND = "PostgreSQLStand"
-SUPPORTED_POSTGRES_MAJORS = tuple(range(10, 19))
+SUPPORTED_POSTGRES_MAJORS = tuple(range(10, 20))
 MANAGED_RESOURCE_SUFFIX = "-pg-stand-managed"
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,62}$")
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")

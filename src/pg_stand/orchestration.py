@@ -16,6 +16,17 @@ MACHINE_INTERFACE = {
     "capabilities_option": "--component-capabilities",
 }
 COMPONENT = "pg_stand"
+MACHINE_UNSUPPORTED = frozenset(
+    {
+        "psql",
+        "ssh",
+        "watch",
+        "replication watch",
+        "logs --follow",
+        "events --follow",
+        "dsn --show-password",
+    }
+)
 
 EXIT_CODES = {
     "success": 0,
@@ -92,16 +103,10 @@ def static_capabilities() -> dict[str, Any]:
             "blocked",
         ],
         "exit_codes": EXIT_CODES,
-        "machine_unsupported_commands": [
-            "dsn --show-password",
-            "events --follow",
-            "logs --follow",
-            "psql",
-            "ssh",
-            "watch",
-        ],
+        "machine_unsupported_commands": sorted(MACHINE_UNSUPPORTED),
         "secret_policy": {
-            "machine_output_redacts_secrets": True,
+            "machine_output_redacts_secrets": False,
+            "managed_passwords_redacted": True,
             "dsn_password_requires_explicit_flag": True,
         },
     }

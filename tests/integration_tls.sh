@@ -6,13 +6,14 @@ PG_STAND_POSTGRES_VERSION=${PG_STAND_POSTGRES_VERSION:-}
 SINGLE_CONFIG=src/pg_stand/configs/single.yaml
 FULL_CONFIG=src/pg_stand/configs/primary-standby-sync-logical.yaml
 ACTIVE_CONFIG=
+TLS_MODE=--tls
 
 pg_stand() {
   if [ -n "$PG_STAND_POSTGRES_VERSION" ]; then
     "$PG_STAND_BIN" --pg-version "$PG_STAND_POSTGRES_VERSION" \
-      --tls -c "$ACTIVE_CONFIG" "$@"
+      "$TLS_MODE" -c "$ACTIVE_CONFIG" "$@"
   else
-    "$PG_STAND_BIN" --tls -c "$ACTIVE_CONFIG" "$@"
+    "$PG_STAND_BIN" "$TLS_MODE" -c "$ACTIVE_CONFIG" "$@"
   fi
 }
 
@@ -34,6 +35,17 @@ run_tls_psql() {
     "$container" \
     psql --host 127.0.0.1 --port 5432 --username postgres --dbname app_01 \
     --no-align --tuples-only --set ON_ERROR_STOP=1 "$@"
+}
+
+check_server_major() {
+  if [ -n "$PG_STAND_POSTGRES_VERSION" ]; then
+    actual_major=$(run_tls_psql "$1" \
+      --command "select current_setting('server_version_num')::int / 10000")
+    if [ "$actual_major" != "$PG_STAND_POSTGRES_VERSION" ]; then
+      echo "$1 runs PostgreSQL $actual_major, expected $PG_STAND_POSTGRES_VERSION" >&2
+      exit 1
+    fi
+  fi
 }
 
 run_tls_pgbouncer() {
@@ -68,6 +80,7 @@ ACTIVE_CONFIG=$SINGLE_CONFIG
 pg_stand recreate --clear-data --timeout 300
 pg_stand health
 
+check_server_major pg-stand-single-primary-pg-stand-managed
 run_tls_psql pg-stand-single-primary-pg-stand-managed \
   --command "select ssl from pg_stat_ssl where pid = pg_backend_pid()"
 run_tls_pgbouncer pg-stand-single-primary-pg-stand-managed 6432 \
@@ -156,6 +169,9 @@ ACTIVE_CONFIG=$FULL_CONFIG
 pg_stand recreate --clear-data --timeout 300
 pg_stand health
 
+check_server_major pg-stand-sync-logical-primary-pg-stand-managed
+check_server_major pg-stand-sync-logical-standby-pg-stand-managed
+check_server_major pg-stand-sync-logical-subscriber-pg-stand-managed
 run_tls_psql pg-stand-sync-logical-primary-pg-stand-managed \
   --command "create table tls_ci_probe (id bigint primary key, payload text not null); \
 insert into tls_ci_probe values (1, 'certificate-only')"
@@ -210,6 +226,61 @@ printf '%s\n' "$client_dns" | grep -F "replicator|true|/CN=replicator/O=pg-stand
 run_tls_psql pg-stand-sync-logical-primary-pg-stand-managed \
   --command "select database from pg_replication_slots \
 where slot_name = 'pg_stand_all_tables_slot'" | grep -Fx 'app_01'
+
+# A row with NULL pid in pg_stat_subscription is not an active worker.
+run_tls_psql pg-stand-sync-logical-subscriber-pg-stand-managed \
+  --command "alter subscription pg_stand_all_tables_sub disable"
+if pg_stand health >/dev/null; then
+  echo "disabled logical subscription reported healthy" >&2
+  exit 1
+else
+  test "$?" -eq 1
+fi
+pg_stand logical sync --timeout 120
+
+# FOR ALL TABLES can still omit INSERT while workers and slots stay active.
+publisher=pg-stand-sync-logical-primary-pg-stand-managed
+subscriber=pg-stand-sync-logical-subscriber-pg-stand-managed
+run_tls_psql "$publisher" -c "alter publication pg_stand_all_tables set (publish='update,delete')"
+if pg_stand health >/dev/null || pg_stand logical sync --timeout 30; then
+  echo "incomplete publication accepted" >&2
+  exit 1
+fi
+run_tls_psql "$publisher" -c "alter publication pg_stand_all_tables set (publish='insert,update,delete,truncate')"
+
+# An orphaned slot must be rejected before the first destructive action.
+run_tls_psql "$subscriber" -c "create table full_sync_guard(id int)"
+run_tls_psql "$subscriber" -c "alter subscription pg_stand_all_tables_sub rename to drifted_sub"
+if pg_stand logical sync --full --timeout 60; then
+  echo "renamed subscription accepted" >&2
+  exit 1
+fi
+run_tls_psql "$subscriber" -c "select to_regclass('public.full_sync_guard') is not null" | grep -Fx t
+run_tls_psql "$subscriber" -c "alter subscription drifted_sub rename to pg_stand_all_tables_sub"
+pg_stand logical sync --full --timeout 180
+pg_stand health >/dev/null
+run_tls_psql pg-stand-sync-logical-subscriber-pg-stand-managed \
+  --command "select payload from tls_ci_probe where id=1" | grep -Fx 'certificate-only'
+run_tls_psql pg-stand-sync-logical-subscriber-pg-stand-managed \
+  --command "select count(*) from pg_database where datname ~ '^app_[0-9][0-9]$'" | grep -Fx '10'
+# Refresh a live subscription after changing its authentication method.
+TLS_MODE=--no-tls
+pg_stand apply --restart --timeout 240
+pg_stand health >/dev/null
+docker exec pg-stand-sync-logical-subscriber-pg-stand-managed \
+  psql -X -U postgres -d app_01 -At -v ON_ERROR_STOP=1 \
+  -c "select subconninfo like '%passfile=%' and subconninfo not like '%password=%' \
+from pg_subscription where subname='pg_stand_all_tables_sub'" | grep -Fx 't'
+for node in primary standby subscriber; do
+  environment=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \
+    "pg-stand-sync-logical-$node-pg-stand-managed")
+  if printf '%s\n' "$environment" | grep -Eq '^(POSTGRES_PASSWORD|PGPASSWORD|REPLICATION_PASSWORD)='; then
+    echo "password persisted in Docker container configuration" >&2
+    exit 1
+  fi
+done
+pg_stand standby reinit --force --timeout 180
+pg_stand health >/dev/null
 
 pg_stand down --clear-data --timeout 20
 ACTIVE_CONFIG=

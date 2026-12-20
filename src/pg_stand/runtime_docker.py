@@ -11,7 +11,8 @@ from typing import Any
 from docker.errors import APIError, BuildError, ImageNotFound, NotFound
 
 from pg_stand.assets import docker_build_context
-from pg_stand.credentials import clean_credentials, credentials_status
+from pg_stand.config import NodeConfig
+from pg_stand.credentials import clean_credentials, credentials_status, validate_cleanup_credentials
 from pg_stand.errors import DockerRuntimeError
 from pg_stand.locking import serialized
 from pg_stand.runtime_common import (
@@ -27,6 +28,8 @@ from pg_stand.runtime_common import (
     MANAGED_LABEL,
     MANAGED_RESOURCE_SUFFIX,
     NODE_LABEL,
+    PGBOUNCER_SESSION_PORT,
+    PGBOUNCER_TRANSACTION_PORT,
     PGBOUNCER_VERSION,
     PROJECT_LABEL,
     RESOURCE_KIND_LABEL,
@@ -36,7 +39,96 @@ from pg_stand.runtime_common import (
 )
 
 
+def _docker_bytes(value: str) -> int:
+    suffix = value[-1].lower()
+    if suffix not in "bkmg":
+        return int(value)
+    return int(value[:-1]) * 1024 ** "bkmg".index(suffix)
+
+
 class DockerResourceMixin:
+    @staticmethod
+    def _node_ports(node: NodeConfig) -> dict[str, tuple[str, int]]:
+        return {
+            "5432/tcp": (node.bind_address, node.published_port),
+            "22/tcp": (node.bind_address, node.ssh_published_port),
+            f"{PGBOUNCER_SESSION_PORT}/tcp": (
+                node.bind_address,
+                node.pgbouncer_session_published_port,
+            ),
+            f"{PGBOUNCER_TRANSACTION_PORT}/tcp": (
+                node.bind_address,
+                node.pgbouncer_transaction_published_port,
+            ),
+        }
+
+    def _container_drift(self, container: Any, name: str, node: NodeConfig) -> list[str]:
+        # A reload never changes Docker creation labels. Check the actual resources.
+        attrs = container.attrs
+        host = attrs.get("HostConfig") or {}
+        issues = []
+        mounts = {
+            m["Destination"]: (m.get("Source"), m.get("RW"))
+            for m in attrs.get("Mounts", [])
+            if m.get("Type") == "bind"
+        }
+        paths = self._node_storage(name)
+        for source, bind in self._database_binds(paths).items():
+            if mounts.get(bind["bind"]) != (source, bind["mode"] == "rw"):
+                issues.append(f"{name}.mount.{bind['bind']}")
+        config = attrs.get("Config") or {}
+        if config.get("Cmd") != self._postgres_command(name):
+            issues.append(f"{name}.command")
+        if config.get("Image") != self.config.postgres.image_name:
+            issues.append(f"{name}.image")
+        elif attrs.get("Image"):
+            try:
+                if self.client.images.get(self.config.postgres.image_name).id != attrs["Image"]:
+                    issues.append(f"{name}.image_id")
+            except ImageNotFound:
+                issues.append(f"{name}.image_id")
+        for key, value in {
+            "NanoCpus": int(node.cpu_limit * 1_000_000_000),
+            "Memory": _docker_bytes(node.memory_limit),
+            "ShmSize": _docker_bytes(node.shm_size),
+        }.items():
+            if host.get(key) != value:
+                issues.append(f"{name}.{key}")
+        bindings = host.get("PortBindings") or {}
+        live = (attrs.get("NetworkSettings") or {}).get("Ports") or {}
+        for service, (address, port) in self._node_ports(node).items():
+            endpoints = (
+                live.get(service) if container.status == "running" else bindings.get(service)
+            ) or []
+            if len(endpoints) != 1 or (
+                endpoints[0].get("HostIp"),
+                endpoints[0].get("HostPort"),
+            ) != (address, str(port)):
+                issues.append(f"{name}.port.{service}")
+        return issues
+
+    @staticmethod
+    def _require_matching_resources(issues: list[str]) -> None:
+        if issues:
+            raise DockerRuntimeError(
+                "Docker configuration differs, review plan before restart: " + ", ".join(issues)
+            )
+
+    def _is_storage_observer(self, container: Any) -> bool:
+        labels = _resource_labels(container)
+        return (
+            labels.get(INSTANCE_LABEL) == self.config.instance_id
+            and labels.get(PROJECT_LABEL) == self.config.metadata.name
+            and labels.get(MANAGED_LABEL) == "true"
+            and labels.get(RESOURCE_KIND_LABEL) == "helper"
+            and labels.get(NODE_LABEL) == "storage-helper"
+            and all(
+                m.get("RW") is False
+                for m in container.attrs.get("Mounts", [])
+                if m.get("Type") == "bind"
+            )
+        )
+
     def _belongs_to_current_stand(self, resource: Any) -> bool:
         labels = _resource_labels(resource)
         return (
@@ -56,6 +148,9 @@ class DockerResourceMixin:
             filters=self._managed_filters(resource_kind="active-lock", project=None)
         ):
             if self._belongs_to_current_stand(lease):
+                storage = _resource_labels(lease).get(STORAGE_ROOT_LABEL)
+                if storage and storage != str(self._storage_root()):
+                    raise DockerRuntimeError("active lease uses another storage root")
                 continue
             labels = _resource_labels(lease)
             for label in (STORAGE_ROOT_LABEL, CREDENTIAL_ROOT_LABEL):
@@ -67,10 +162,21 @@ class DockerResourceMixin:
                     for root in roots
                 ):
                     raise DockerRuntimeError("storage or credentials overlap another stand lease")
+        owned = {node.container_name: name for name, node in self._configured_nodes()}
         for container in self.client.containers.list(all=True, ignore_removed=True):
-            if self._belongs_to_current_stand(container) and container.name in {
-                node.container_name for _, node in self._configured_nodes()
-            }:
+            if self._is_storage_observer(container):
+                continue
+            if self._belongs_to_current_stand(container) and container.name in owned:
+                paths = self._node_storage(owned[container.name])
+                mounts = {
+                    m.get("Destination"): m.get("Source")
+                    for m in container.attrs.get("Mounts", [])
+                    if m.get("Type") == "bind"
+                }
+                if any(mounts.get(v["bind"]) != k for k, v in self._storage_binds(paths).items()):
+                    raise DockerRuntimeError(
+                        f"{container.name} uses different storage mounts, use the original profile"
+                    )
                 continue
             for mount in container.attrs.get("Mounts", []):
                 if mount.get("Type") != "bind" or not mount.get("Source"):
@@ -109,9 +215,10 @@ class DockerResourceMixin:
             if network.name not in attached:
                 network.connect(container)
 
-    def _assert_resource_conflicts(self) -> None:
-        """Preflight names, Docker port bindings, mounts and external networks."""
-        names = {node.container_name for _, node in self._configured_nodes()}
+    def _assert_resource_conflicts(self) -> list[str]:
+        """Reject conflicts and report resource differences fixable by replacement."""
+        issues = []
+        names = {node.container_name: (name, node) for name, node in self._configured_nodes()}
         requested = {
             (node.bind_address, port)
             for _, node in self._configured_nodes()
@@ -124,6 +231,7 @@ class DockerResourceMixin:
         }
         for container in self.client.containers.list(all=True, ignore_removed=True):
             if self._belongs_to_current_stand(container) and container.name in names:
+                issues.extend(self._container_drift(container, *names[container.name]))
                 continue
             if container.name in names:
                 raise DockerRuntimeError(
@@ -165,6 +273,7 @@ class DockerResourceMixin:
                 raise DockerRuntimeError(f"network name {network.name} belongs to another owner")
         self._assert_storage_unshared(credentials=True)
         self._external_networks()
+        return sorted(issues)
 
     def _ensure_image(self) -> None:
         image = self.config.postgres.image_name
@@ -489,6 +598,11 @@ class DockerResourceMixin:
             raise DockerRuntimeError("cleanup requires at least one cleanup scope")
         self._ping()
         self._assert_storage_unshared(credentials=remove_credentials)
+        if remove_storage:
+            self._check_clean_target()
+        if remove_credentials:
+            validate_cleanup_credentials(self.config.project_directory)
+            self._assert_credentials_unshared(clearing_current=remove_storage)
         reserve_active_lock = remove_storage or remove_credentials
         if reserve_active_lock:
             self._acquire_active_lock()
@@ -598,12 +712,9 @@ class DockerResourceMixin:
             }
         )
         configured_cpu = sum(node.cpu_limit for _, node in self._configured_nodes())
-        configured_memory = 0
-        for _, node in self._configured_nodes():
-            suffix = node.memory_limit[-1].lower()
-            factor = {"b": 1, "k": 1024, "m": 1024**2, "g": 1024**3}.get(suffix, 1)
-            number = node.memory_limit[:-1] if suffix in "bkmg" else node.memory_limit
-            configured_memory += int(number) * factor
+        configured_memory = sum(
+            _docker_bytes(node.memory_limit) for _, node in self._configured_nodes()
+        )
         enough_cpu = configured_cpu <= float(info.get("NCPU", 0) or 0)
         enough_memory = configured_memory <= int(info.get("MemTotal", 0) or 0)
         checks.append(
@@ -633,6 +744,17 @@ class DockerResourceMixin:
         )
         for node_name, node in self._configured_nodes():
             container = self._owned_container(node, node_name)
+            drift = (
+                self._container_drift(container, node_name, node) if container is not None else []
+            )
+            if drift:
+                checks.append(
+                    {
+                        "id": f"node.{node_name}.resources",
+                        "status": "degraded",
+                        "summary": "Docker configuration differs: " + ", ".join(drift),
+                    }
+                )
             for service, port in (
                 ("postgresql", node.published_port),
                 ("ssh", node.ssh_published_port),
@@ -640,7 +762,11 @@ class DockerResourceMixin:
                 ("pgbouncer_transaction", node.pgbouncer_transaction_published_port),
             ):
                 if container is not None:
-                    available, detail = True, "reserved by the owned container"
+                    service_key = next(
+                        key for key, (_, value) in self._node_ports(node).items() if value == port
+                    )
+                    available = f"{node_name}.port.{service_key}" not in drift
+                    detail = "reserved by the owned container" if available else "binding differs"
                 else:
                     available, detail = self._port_available(node.bind_address, port)
                 checks.append(
@@ -668,6 +794,7 @@ class DockerResourceMixin:
                 ),
             }
         )
+        needs_credentials = bool(self._read_applied_state() or self._has_running_owned_nodes())
         credential_report = credentials_status(self.config.project_directory)
         generators_ready = all(credential_report["generators"].values())
         checks.append(
@@ -689,8 +816,10 @@ class DockerResourceMixin:
             ]
             modes_ok = all(mode == "0o600" for mode in private_modes)
             ready = entry["state"] == "ready" and modes_ok
-            pending = entry["state"] == "absent" and (
-                credential_type == "database" or generators_ready
+            pending = (
+                not needs_credentials
+                and entry["state"] == "absent"
+                and (credential_type == "database" or generators_ready)
             )
             checks.append(
                 {
@@ -703,7 +832,11 @@ class DockerResourceMixin:
                             "will be generated on first up"
                             if pending
                             else (
-                                "credential set is ready" if ready else "credential set is invalid"
+                                "credential set is ready"
+                                if ready
+                                else "restore missing credentials from backup"
+                                if entry["state"] == "absent"
+                                else "credential set is invalid"
                             )
                         )
                     ),

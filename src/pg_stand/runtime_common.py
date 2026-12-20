@@ -456,15 +456,17 @@ if [ ! -s "$PGDATA/PG_VERSION" ]; then
       pg_basebackup -h "$PRIMARY_HOST" -p 5432 -U "$REPLICATION_USER" \
       -D "$PGDATA" --waldir="$PGWAL" -Fp -Xs -P --checkpoint=fast
   else
-    gosu postgres env PGPASSWORD="$REPLICATION_PASSWORD" pg_basebackup \
+    install -o postgres -g postgres -m 0600 /pg-stand-passfile /tmp/bootstrap.pgpass
+    gosu postgres env PGPASSFILE=/tmp/bootstrap.pgpass pg_basebackup \
       -h "$PRIMARY_HOST" -p 5432 -U "$REPLICATION_USER" \
       -D "$PGDATA" --waldir="$PGWAL" -Fp -Xs -P --checkpoint=fast
   fi
 fi
 
-if [ -n "$PGPASS_LINE" ]; then
-  printf '%s\n' "$PGPASS_LINE" > "$PGDATA/standby.pgpass"
-  chmod 0600 "$PGDATA/standby.pgpass"
+if [ "$PG_STAND_TLS_ENABLED" != "1" ]; then
+  install -o postgres -g postgres -m 0600 /pg-stand-passfile "$PGDATA/standby.pgpass"
+else
+  rm -f "$PGDATA/standby.pgpass"
 fi
 if [ "$POSTGRES_MAJOR" -ge 12 ]; then
   printf "primary_conninfo = '%s'\n" "$PRIMARY_CONNINFO" \
@@ -484,9 +486,6 @@ else
 fi
 chown postgres:postgres "$PGDATA"
 chown postgres:postgres "$PGWAL" "$PGLOG"
-if [ -f "$PGDATA/standby.pgpass" ]; then
-  chown postgres:postgres "$PGDATA/standby.pgpass"
-fi
 if [ "$POSTGRES_MAJOR" -ge 12 ]; then
   chown postgres:postgres "$PGDATA/pg_stand_replication.conf" "$PGDATA/standby.signal"
 else

@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
-import io
 import json
 import re
 import sys
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -20,9 +19,9 @@ import yaml
 from pg_stand.assets import initialize_project
 from pg_stand.cli_parser import _parser
 from pg_stand.config import StandConfig, load_config
-from pg_stand.errors import DockerRuntimeError, PgStandError, PreconditionError
-from pg_stand.locking import project_operation
-from pg_stand.orchestration import EXIT_CODES, envelope, static_capabilities
+from pg_stand.errors import ConfigError, DockerRuntimeError, PgStandError, PreconditionError
+from pg_stand.orchestration import EXIT_CODES, MACHINE_UNSUPPORTED, envelope, static_capabilities
+from pg_stand.redaction import Redactor
 from pg_stand.runtime import StandManager, discover_active_stand, discover_stands
 
 _DURATION_RE = re.compile(r"^(?P<value>[0-9]+(?:\.[0-9]+)?)(?P<unit>[smhd])$")
@@ -46,19 +45,19 @@ def _emit_stream(value: Any, *, as_json: bool) -> None:
 def _moment(value: str, *, now: datetime | None = None) -> datetime:
     reference = now or datetime.now(timezone.utc)
     match = _DURATION_RE.fullmatch(value.strip().lower())
-    if match:
-        factors = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-        seconds = float(match.group("value")) * factors[match.group("unit")]
-        return reference - timedelta(seconds=seconds)
     try:
+        if match:
+            factors = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+            seconds = float(match.group("value")) * factors[match.group("unit")]
+            return reference - timedelta(seconds=seconds)
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise DockerRuntimeError(
-            f"invalid time {value!r}; use an ISO-8601 timestamp or duration such as 30m"
-        ) from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ConfigError(
+            "invalid time, use an ISO-8601 timestamp or duration such as 30m"
+        ) from None
 
 
 def _health_options(args: argparse.Namespace) -> dict[str, Any]:
@@ -82,17 +81,17 @@ def _postgres_parameters_override(value: str | None) -> dict[str, Any] | None:
             document = json.load(sys.stdin)
         else:
             document = json.loads(Path(value).expanduser().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise DockerRuntimeError(f"cannot read PostgreSQL parameters JSON: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"cannot read PostgreSQL parameters JSON: {exc}") from exc
     if not isinstance(document, dict):
-        raise DockerRuntimeError("PostgreSQL parameters JSON must be an object")
+        raise ConfigError("PostgreSQL parameters JSON must be an object")
     configurator_artifact = "postgresql_conf" in document
     if configurator_artifact:
         document = document["postgresql_conf"]
     elif isinstance(document.get("postgresql"), dict) and "parameters" in document["postgresql"]:
         document = document["postgresql"]["parameters"]
     if not isinstance(document, dict):
-        raise DockerRuntimeError("PostgreSQL parameters JSON must resolve to a parameter object")
+        raise ConfigError("PostgreSQL parameters JSON must resolve to a parameter object")
     if configurator_artifact:
         document = {
             name: _decode_postgresql_conf_value(parameter_value)
@@ -110,9 +109,10 @@ def _decode_postgresql_conf_value(value: Any) -> Any:
 
 def _watch(manager: StandManager, args: argparse.Namespace, *, replication_only: bool) -> int:
     samples = 0
+    redactor = Redactor(manager.config.project_directory)
     while args.count == 0 or samples < args.count:
         value = manager.replication_status() if replication_only else manager.overview()
-        _emit_stream(value, as_json=args.json or args.json_lines)
+        _emit_stream(redactor.result(value), as_json=args.json or args.json_lines)
         samples += 1
         if args.count == 0 or samples < args.count:
             time.sleep(args.interval)
@@ -131,19 +131,26 @@ def _emit_pretty_logs(records: list[dict[str, Any]]) -> None:
                 print(f"  {key}: {record[key]}")
 
 
-def _execute(args: argparse.Namespace, config: StandConfig) -> int:
-    mutates = args.command in {"up", "apply", "stop", "restart", "recreate", "down", "logical"}
-    mutates |= args.command == "cleanup" and args.cleanup_command == "run"
-    mutates |= args.command == "storage" and args.storage_command in {"init", "clean"}
-    mutates |= args.command == "node" and args.node_command == "restart"
-    mutates |= args.command == "standby"
-    if mutates and not getattr(args, "dry_run", False):
-        with project_operation(config.project_directory):
-            return _execute_command(args, config)
-    return _execute_command(args, config)
+@dataclass(frozen=True)
+class CommandResult:
+    value: Any = None
+    code: int = 0
 
 
-def _execute_command(args: argparse.Namespace, config: StandConfig) -> int:
+def _execute(args: argparse.Namespace, config: StandConfig | None) -> CommandResult:
+    if args.command == "active":
+        result = discover_active_stand(project_directory=args.project, name=args.name)
+        return CommandResult(result, 0 if result["active"] else 1)
+    if args.command == "list":
+        return CommandResult(discover_stands())
+    if args.command == "init":
+        return CommandResult(
+            initialize_project(args.directory or args.project or ".", force=args.force)
+        )
+    if args.command == "capabilities" and config is None:
+        return CommandResult(static_capabilities())
+    if config is None:
+        raise ConfigError(f"--config is required for {args.command}")
     if args.command == "validate":
         result = {
             "valid": True,
@@ -154,89 +161,75 @@ def _execute_command(args: argparse.Namespace, config: StandConfig) -> int:
             "topology": config.topology.mode,
             "tls": config.postgres.tls.enabled,
         }
-        _emit(result, as_json=args.json)
-        return 0
+        return CommandResult(result)
     if args.command == "show":
-        _emit(config.public_document(), as_json=args.json)
-        return 0
+        return CommandResult(config.public_document())
 
+    if args.command in {"logs", "events"}:
+        now = datetime.now(timezone.utc)
+        start = _moment(args.since, now=now) if args.since is not None else None
+        end = _moment(args.until, now=now) if args.until is not None else None
     manager = _manager(config)
     if args.command == "up":
-        _emit(manager.up(timeout_seconds=args.timeout), as_json=args.json)
+        result = manager.up(timeout_seconds=args.timeout)
     elif args.command == "status":
-        _emit(manager.status(), as_json=args.json)
+        result = manager.status()
     elif args.command == "plan":
         result = manager.plan()
-        _emit(result, as_json=args.json)
-        return 2 if result["required_action"] == "blocked" else 0
+        return CommandResult(result, 2 if result["required_action"] == "blocked" else 0)
     elif args.command == "resources":
-        _emit(manager.resources(args.node), as_json=args.json)
+        result = manager.resources(args.node)
     elif args.command == "health":
         result = manager.health(**_health_options(args))
-        _emit(result, as_json=args.json)
-        return int(result["exit_code"])
+        return CommandResult(result, int(result["exit_code"]))
     elif args.command == "wait":
         result = manager.wait_until_healthy(
             timeout_seconds=args.timeout,
             interval_seconds=args.interval,
             **_health_options(args),
         )
-        _emit(result, as_json=args.json)
-        return int(result["exit_code"])
+        return CommandResult(result, int(result["exit_code"]))
     elif args.command == "watch":
-        return _watch(manager, args, replication_only=False)
+        return CommandResult(code=_watch(manager, args, replication_only=False))
     elif args.command == "replication":
         if args.replication_command == "watch":
-            return _watch(manager, args, replication_only=True)
-        _emit(manager.replication_status(), as_json=args.json)
+            return CommandResult(code=_watch(manager, args, replication_only=True))
+        result = manager.replication_status()
     elif args.command == "apply":
         requested_mode = "restart" if args.restart else ("reload" if args.reload else None)
         if args.dry_run:
             result = manager.plan(requested_mode=requested_mode)
-            _emit(result, as_json=args.json)
             if result["required_action"] == "blocked":
-                return 2
-            return 0 if result["can_apply"] else 1
+                return CommandResult(result, 2)
+            return CommandResult(result, 0 if result["can_apply"] else 1)
         if requested_mode is None:
-            raise DockerRuntimeError(
-                "apply requires --reload or --restart unless --dry-run is used"
-            )
-        if args.plan_hash:
-            current_plan = manager.plan(requested_mode=requested_mode)
-            if current_plan["plan_hash"] != args.plan_hash:
-                raise PreconditionError(
-                    "stale plan: expected "
-                    f"{args.plan_hash}, current plan is {current_plan['plan_hash']}"
-                )
-        _emit(
-            manager.apply(
-                mode=requested_mode,
-                timeout_seconds=args.timeout,
-                stop_timeout_seconds=args.stop_timeout,
-            ),
-            as_json=args.json,
+            raise ConfigError("apply requires --reload or --restart unless --dry-run is used")
+        result = manager.apply(
+            mode=requested_mode,
+            plan_hash=args.plan_hash,
+            timeout_seconds=args.timeout,
+            stop_timeout_seconds=args.stop_timeout,
         )
     elif args.command == "stop":
         manager.stop(timeout_seconds=args.timeout)
-        _emit({"project": config.metadata.name, "state": "stopped"}, as_json=args.json)
+        result = {"project": config.metadata.name, "state": "stopped"}
     elif args.command == "restart":
-        manager.stop(timeout_seconds=args.stop_timeout)
-        _emit(manager.up(timeout_seconds=args.timeout), as_json=args.json)
+        result = manager.restart(
+            timeout_seconds=args.timeout, stop_timeout_seconds=args.stop_timeout
+        )
     elif args.command == "recreate":
-        _emit(
-            manager.recreate(
-                clear_data=args.clear_data,
-                timeout_seconds=args.timeout,
-                stop_timeout_seconds=args.stop_timeout,
-            ),
-            as_json=args.json,
+        result = manager.recreate(
+            clear_data=args.clear_data,
+            timeout_seconds=args.timeout,
+            stop_timeout_seconds=args.stop_timeout,
         )
     elif args.command == "down":
         manager.down(clear_data=args.clear_data, timeout_seconds=args.timeout)
-        _emit(
-            {"project": config.metadata.name, "state": "removed", "data_cleared": args.clear_data},
-            as_json=args.json,
-        )
+        result = {
+            "project": config.metadata.name,
+            "state": "removed",
+            "data_cleared": args.clear_data,
+        }
     elif args.command == "storage":
         if args.storage_command == "init":
             result = manager.storage_init()
@@ -248,23 +241,13 @@ def _execute_command(args: argparse.Namespace, config: StandConfig) -> int:
             result = manager.storage_clean()
         else:  # pragma: no cover
             raise AssertionError(f"unhandled storage command: {args.storage_command}")
-        _emit(result, as_json=args.json)
     elif args.command == "logical":
-        _emit(
-            manager.logical_sync(
-                full=args.full,
-                timeout_seconds=args.timeout,
-                stop_timeout_seconds=args.stop_timeout,
-            ),
-            as_json=args.json,
+        result = manager.logical_sync(
+            full=args.full, timeout_seconds=args.timeout, stop_timeout_seconds=args.stop_timeout
         )
     elif args.command == "standby":
-        _emit(
-            manager.standby_reinit(
-                timeout_seconds=args.timeout,
-                stop_timeout_seconds=args.stop_timeout,
-            ),
-            as_json=args.json,
+        result = manager.standby_reinit(
+            timeout_seconds=args.timeout, stop_timeout_seconds=args.stop_timeout
         )
     elif args.command == "node":
         if args.node_command == "inspect":
@@ -275,61 +258,52 @@ def _execute_command(args: argparse.Namespace, config: StandConfig) -> int:
                 timeout_seconds=args.timeout,
                 stop_timeout_seconds=args.stop_timeout,
             )
-        _emit(result, as_json=args.json)
     elif args.command == "logs":
         has_filters = any((args.since, args.until, args.severity, args.backend_type, args.contains))
         if args.follow:
             if args.node == "all" or has_filters or args.format != "raw":
                 raise DockerRuntimeError("--follow supports one node in raw format without filters")
             manager.logs(args.node, follow=True, tail=args.tail)
+            return CommandResult()
         elif args.format == "raw" and args.node != "all" and not has_filters and not args.json:
             manager.logs(args.node, tail=args.tail)
+            return CommandResult()
         else:
-            now = datetime.now(timezone.utc)
             records = manager.log_records(
                 args.node,
                 tail=args.tail,
-                since=_moment(args.since, now=now) if args.since else None,
-                until=_moment(args.until, now=now) if args.until else None,
+                since=start,
+                until=end,
                 severity=args.severity,
                 backend_type=args.backend_type,
                 contains=args.contains,
             )
-            if args.json or args.format == "json":
-                print(json.dumps(records, indent=2, sort_keys=True))
-            else:
-                _emit_pretty_logs(records)
+            return CommandResult(records)
     elif args.command == "events":
         if args.follow and args.until:
             raise DockerRuntimeError("events --follow cannot be combined with --until")
-        now = datetime.now(timezone.utc)
-        since = int(_moment(args.since, now=now).timestamp())
-        until = (
-            None
-            if args.follow
-            else int((_moment(args.until, now=now) if args.until else now).timestamp())
-        )
-        for event in manager.docker_events(since_epoch=since, until_epoch=until, count=args.count):
-            _emit_stream(event, as_json=args.json or args.json_lines)
+        since = int(start.timestamp())
+        until = None if args.follow else int((end or now).timestamp())
+        events = manager.docker_events(since_epoch=since, until_epoch=until, count=args.count)
+        if args.machine:
+            return CommandResult(list(events))
+        redactor = Redactor(config.project_directory)
+        for event in events:
+            _emit_stream(redactor.result(event), as_json=args.json or args.json_lines)
+        return CommandResult()
     elif args.command == "doctor":
         result = manager.doctor()
-        _emit(result, as_json=args.json)
-        return int(result["exit_code"])
+        return CommandResult(result, int(result["exit_code"]))
     elif args.command == "capabilities":
-        _emit(manager.capabilities(), as_json=args.json)
+        result = manager.capabilities()
     elif args.command == "dsn":
-        _emit(
-            manager.connection_info(
-                args.node,
-                database=args.database,
-                show_password=args.show_password,
-            ),
-            as_json=args.json,
+        result = manager.connection_info(
+            args.node, database=args.database, show_password=args.show_password
         )
     elif args.command == "psql":
-        return manager.run_psql(args.node, database=args.database)
+        return CommandResult(code=manager.run_psql(args.node, database=args.database))
     elif args.command == "ssh":
-        return manager.run_ssh(args.node)
+        return CommandResult(code=manager.run_ssh(args.node))
     elif args.command == "image":
         if args.image_command == "list":
             result = manager.image_list()
@@ -337,7 +311,6 @@ def _execute_command(args: argparse.Namespace, config: StandConfig) -> int:
             result = manager.image_inspect()
         else:
             result = manager.image_build()
-        _emit(result, as_json=args.json)
     elif args.command == "cleanup":
         if args.cleanup_command == "status":
             result = manager.cleanup_status()
@@ -350,12 +323,11 @@ def _execute_command(args: argparse.Namespace, config: StandConfig) -> int:
                 remove_credentials=args.all,
                 stop_timeout_seconds=args.stop_timeout,
             )
-        _emit(result, as_json=args.json)
     elif args.command == "sql":
-        print(manager.sql(args.node, args.statement, database=args.database))
+        result = manager.sql(args.node, args.statement, database=args.database)
     else:  # pragma: no cover
         raise AssertionError(f"unhandled command: {args.command}")
-    return 0
+    return CommandResult(result)
 
 
 def _command_name(args: argparse.Namespace) -> str:
@@ -374,27 +346,16 @@ def _command_name(args: argparse.Namespace) -> str:
 
 
 def _machine_supported(args: argparse.Namespace) -> bool:
-    if args.command in {"psql", "ssh", "watch"}:
-        return False
-    if args.command == "dsn" and args.show_password:
-        return False
-    if args.command in {"logs", "events"} and args.follow:
-        return False
-    return True
-
-
-def _decode_machine_result(output: str) -> Any:
-    text = output.strip()
-    if not text:
-        return None
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return {"stdout": text}
+    name = _command_name(args)
+    if getattr(args, "follow", False):
+        name += " --follow"
+    if getattr(args, "show_password", False):
+        name += " --show-password"
+    return name not in MACHINE_UNSUPPORTED
 
 
 def _machine_status(args: argparse.Namespace, result: Any, exit_code: int) -> str:
-    if args.command == "plan" and isinstance(result, dict):
+    if args.command in {"plan", "apply"} and isinstance(result, dict):
         if result.get("required_action") == "blocked":
             return "blocked"
     if exit_code == 0:
@@ -435,129 +396,91 @@ def _emit_machine(
     )
 
 
-def _run_machine(args: argparse.Namespace) -> int:
-    if not _machine_supported(args):
+def _render(args: argparse.Namespace, config: StandConfig | None, response: CommandResult) -> int:
+    result, code = response.value, response.code
+    if not (args.command == "dsn" and args.show_password and not args.machine):
+        result = Redactor(config.project_directory if config else None).result(result)
+    if args.machine:
+        if args.command == "capabilities" and config is not None:
+            result = {"contract": static_capabilities(), "target": result}
+        elif args.command == "sql":
+            result = {"stdout": result}
+        status = _machine_status(args, result, code)
+        _emit_machine(args, result=result, status=status, config=config)
+        if status == "blocked":
+            return EXIT_CODES["precondition_failed"]
+        return EXIT_CODES["partial"] if code == 1 else code
+    if result is not None:
+        if args.command == "sql":
+            print(result)
+        elif args.command == "logs" and not args.json and args.format != "json":
+            _emit_pretty_logs(result)
+        else:
+            _emit(result, as_json=args.json or getattr(args, "format", None) == "json")
+    return code
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    options = argv[: argv.index("--")] if "--" in argv else argv
+    parser = _parser(machine="--machine" in options)
+    args = argparse.Namespace()
+    try:
+        parser.parse_args(argv, namespace=args)
+        if args.component_capabilities:
+            args.command = "capabilities"
+        elif args.command is None:
+            parser.error("a command is required")
+    except ConfigError as exc:
+        args.command = args.command or "unknown"
+        _emit_machine(
+            args, status="failed", error={"code": "validation_error", "message": str(exc)}
+        )
+        return EXIT_CODES["validation_error"]
+    if args.machine and not _machine_supported(args):
         _emit_machine(
             args,
             status="failed",
             error={
                 "code": "unsupported",
-                "message": (
-                    "interactive or unbounded streaming command is not available in machine mode"
-                ),
+                "message": "streaming or interactive command unavailable in machine mode",
             },
         )
         return EXIT_CODES["unsupported"]
-
-    config: StandConfig | None = None
+    config = None
     try:
-        args.json = True
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            if args.command == "active":
-                result = discover_active_stand(project_directory=args.project, name=args.name)
-                exit_code = 0 if result["active"] else 1
-                print(json.dumps(result))
-            elif args.command == "list":
-                print(json.dumps(discover_stands()))
-                exit_code = 0
-            elif args.command == "init":
-                result = initialize_project(args.directory or args.project or ".", force=args.force)
-                exit_code = 0
-                print(json.dumps(result))
-            elif args.command == "capabilities" and args.config is None:
-                result = static_capabilities()
-                exit_code = 0
-                print(json.dumps(result))
-            else:
-                if args.config is None:
-                    raise DockerRuntimeError(f"--config is required for {args.command}")
-                config = load_config(
-                    args.config,
-                    project_directory=args.project,
-                    postgres_version=args.postgres_version,
-                    tls_enabled=args.tls,
-                    postgres_parameters=_postgres_parameters_override(args.parameters_json),
-                )
-                exit_code = _execute(args, config)
-        result = _decode_machine_result(output.getvalue())
-        if args.command == "capabilities" and config is not None and isinstance(result, dict):
-            result = {"contract": static_capabilities(), "target": result}
-        status = _machine_status(args, result, exit_code)
-        _emit_machine(args, result=result, status=status, config=config)
-        if status == "blocked":
-            return EXIT_CODES["precondition_failed"]
-        if exit_code == 1:
-            return EXIT_CODES["partial"]
-        return exit_code
-    except PreconditionError as exc:
-        _emit_machine(
-            args,
-            status="blocked",
-            error={"code": "precondition_failed", "message": str(exc)},
-            config=config,
-        )
-        return EXIT_CODES["precondition_failed"]
-    except (PgStandError, docker.errors.DockerException) as exc:
-        _emit_machine(
-            args,
-            status="failed",
-            error={"code": "execution_error", "message": str(exc)},
-            config=config,
-        )
-        return EXIT_CODES["execution_error"]
-    except KeyboardInterrupt:
-        _emit_machine(
-            args,
-            status="cancelled",
-            error={"code": "cancelled", "message": "interrupted"},
-            config=config,
-        )
-        return EXIT_CODES["cancelled"]
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = _parser()
-    args = parser.parse_args(argv)
-    if args.component_capabilities:
-        args.command = "capabilities"
-    elif args.command is None:
-        parser.error("a command is required")
-    if args.machine:
-        return _run_machine(args)
-    try:
-        if args.command == "active":
-            result = discover_active_stand(project_directory=args.project, name=args.name)
-            _emit(result, as_json=args.json)
-            return 0 if result["active"] else 1
-        if args.command == "list":
-            _emit(discover_stands(), as_json=args.json)
-            return 0
-        if args.command == "init":
-            _emit(
-                initialize_project(args.directory or args.project or ".", force=args.force),
-                as_json=args.json,
+        if args.machine:
+            args.json = True
+        if args.config is not None and args.command not in {"active", "list", "init"}:
+            config = load_config(
+                args.config,
+                project_directory=args.project,
+                postgres_version=args.postgres_version,
+                tls_enabled=args.tls,
+                postgres_parameters=_postgres_parameters_override(args.parameters_json),
             )
-            return 0
-        if args.command == "capabilities" and args.config is None:
-            _emit(static_capabilities(), as_json=args.json)
-            return 0
-        if args.config is None:
-            raise DockerRuntimeError(f"--config is required for {args.command}")
-        config = load_config(
-            args.config,
-            project_directory=args.project,
-            postgres_version=args.postgres_version,
-            tls_enabled=args.tls,
-            postgres_parameters=_postgres_parameters_override(args.parameters_json),
+        return _render(args, config, _execute(args, config))
+    except (PgStandError, docker.errors.DockerException, OSError, KeyboardInterrupt) as exc:
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        message = (
+            "interrupted"
+            if interrupted
+            else Redactor(config.project_directory if config else args.project or Path.cwd()).text(
+                str(exc)
+            )
         )
-        return _execute(args, config)
-    except (PgStandError, docker.errors.DockerException) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
-    except KeyboardInterrupt:
-        print("ERROR: interrupted", file=sys.stderr)
-        return 130
+        if not args.machine:
+            print(f"ERROR: {message}", file=sys.stderr)
+            return 130 if interrupted else 2
+        status, code = "failed", "execution_error"
+        if isinstance(exc, PreconditionError):
+            status, code = "blocked", "precondition_failed"
+        elif interrupted:
+            status, code = "cancelled", "cancelled"
+        elif isinstance(exc, ConfigError):
+            code = "validation_error"
+        _emit_machine(args, status=status, error={"code": code, "message": message}, config=config)
+        return EXIT_CODES[code]
 
 
 if __name__ == "__main__":  # pragma: no cover

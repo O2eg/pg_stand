@@ -461,7 +461,7 @@ def test_plan_reports_foreign_active_stand_before_claiming_it_can_apply(
     client.containers.run.assert_not_called()
     client.networks.list.return_value = []
     available = manager.plan()
-    assert available["required_action"] == ("none" if applied else "up")
+    assert available["required_action"] == "up"  # No running nodes, even with saved state.
     assert available["plan_hash"] != blocked["plan_hash"]
 
 
@@ -470,6 +470,7 @@ def test_plan_reports_foreign_active_stand_before_claiming_it_can_apply(
     [
         (17, "/var/lib/postgresql/data", "/var/lib/postgresql/data"),
         (18, "/var/lib/postgresql/18/docker", "/var/lib/postgresql"),
+        (19, "/var/lib/postgresql/19/docker", "/var/lib/postgresql"),
     ],
 )
 def test_postgres_data_paths(version: int, pgdata: str, data_mount: str) -> None:
@@ -540,9 +541,9 @@ def test_planning_statistics_are_enabled_only_when_supported() -> None:
     assert pg14["pg_stat_statements.max"] == "5000"
 
 
-def test_fixed_csv_logging_profile_is_version_aware() -> None:
-    pg17 = dict(logging_postgres_settings(17))
-    pg18 = dict(logging_postgres_settings(18))
+@pytest.mark.parametrize(("version", "log_connections"), [(17, "off"), (18, ""), (19, "")])
+def test_fixed_csv_logging_profile_is_version_aware(version: int, log_connections: str) -> None:
+    settings = dict(logging_postgres_settings(version))
 
     expected = {
         "log_destination": "csvlog",
@@ -555,13 +556,11 @@ def test_fixed_csv_logging_profile_is_version_aware() -> None:
         "deadlock_timeout": "1s",
         "log_temp_files": "64MB",
         "log_autovacuum_min_duration": "5s",
+        "log_connections": log_connections,
+        "log_replication_commands": "on",
+        "log_recovery_conflict_waits": "on",
     }
-    assert expected.items() <= pg17.items()
-    assert expected.items() <= pg18.items()
-    assert pg17["log_connections"] == "off"
-    assert pg18["log_connections"] == ""
-    assert pg17["log_replication_commands"] == "on"
-    assert pg17["log_recovery_conflict_waits"] == "on"
+    assert expected.items() <= settings.items()
     assert "log_recovery_conflict_waits" not in dict(logging_postgres_settings(13))
 
 
@@ -754,7 +753,8 @@ def test_tls_standby_bootstrap_uses_certificates_without_password_conninfo(
     assert "sslmode=verify-ca" in environment["PRIMARY_CONNINFO"]
     assert "sslcert=/pg-stand-tls/replicator.crt" in environment["PRIMARY_CONNINFO"]
     assert "password=" not in environment["PRIMARY_CONNINFO"]
-    assert environment["PGPASS_LINE"] == ""
+    assert "PGPASS_LINE" not in environment
+    assert "REPLICATION_PASSWORD" not in environment
     tls_credentials = (tmp_path / ".pg_stand" / "credentials" / "tls").resolve()
     assert kwargs["volumes"][str(tls_credentials)]["mode"] == "ro"
 
@@ -832,7 +832,7 @@ def test_replication_mode_uses_separate_alter_system_statements(
 
     with (
         patch.object(manager, "_wait_for_replication", side_effect=[streaming, streaming]) as wait,
-        patch.object(manager, "_psql", return_value="") as psql,
+        patch.object(manager, "_psql", side_effect=["", "", "t", standby_names, "on"]) as psql,
     ):
         assert manager._apply_replication_mode(primary, 30) == streaming
 
@@ -841,8 +841,11 @@ def test_replication_mode_uses_separate_alter_system_statements(
         f"alter system set synchronous_standby_names = '{standby_names}'",
         "alter system set synchronous_commit = 'on'",
         "select pg_catalog.pg_reload_conf()",
+        "show synchronous_standby_names",
+        "show synchronous_commit",
     ]
-    assert all(item.kwargs["synchronous_commit_off"] for item in psql.call_args_list)
+    assert all(item.kwargs["synchronous_commit_off"] for item in psql.call_args_list[:3])
+    assert not any(item.kwargs for item in psql.call_args_list[3:])
     assert wait.call_args_list == [
         call(primary, 30),
         call(primary, 30, expected_sync_state=expected_state),
@@ -1406,6 +1409,10 @@ def test_cleanup_retains_active_lock_until_credentials_are_removed() -> None:
     client.ping.return_value = True
     client.containers.list.side_effect = [[own], [own], []]
     manager = StandManager(config, client=client)
+    own.attrs["Mounts"] = [
+        {"Type": "bind", "Source": path, "Destination": spec["bind"], "RW": True}
+        for path, spec in manager._storage_binds(manager._node_storage("primary")).items()
+    ]
 
     with (
         patch.object(manager, "_acquire_active_lock") as acquire_lock,
@@ -1507,14 +1514,13 @@ def test_cleanup_storage_does_not_build_a_missing_image(tmp_path: Path) -> None:
     )
     client = MagicMock()
     client.ping.return_value = True
+    client.images.get.side_effect = ImageNotFound("missing")
     manager = StandManager(config, client=client)
 
     with (
         patch.object(manager, "_acquire_active_lock"),
         patch.object(manager, "_release_active_lock"),
         patch.object(manager, "_has_running_owned_nodes", return_value=False),
-        patch.object(manager, "storage_clean") as storage_clean,
-        patch.object(manager, "storage_usage", return_value={"total_bytes": 0}) as usage,
     ):
         result = manager.cleanup(
             remove_containers=False,
@@ -1523,8 +1529,12 @@ def test_cleanup_storage_does_not_build_a_missing_image(tmp_path: Path) -> None:
             remove_cache=False,
         )
 
-    usage.assert_called_once_with(ensure_image=False)
-    storage_clean.assert_called_once_with(require_absent_containers=True)
+    client.images.build.assert_not_called()
+    client.images.pull.assert_not_called()
+    client.containers.run.assert_not_called()
+    client.containers.create.assert_not_called()
+    assert "measurement_error" in result["storage_before"]
+    assert not config.storage_root.exists()
     assert result["storage_removed"] is True
 
 

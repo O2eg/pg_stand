@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import shlex
+import re
 import time
 from collections.abc import Callable
 from dataclasses import asdict
@@ -20,8 +20,9 @@ from pg_stand.database_credentials import (
     DatabaseCredentials,
     read_database_credentials,
 )
-from pg_stand.errors import DockerRuntimeError
+from pg_stand.errors import DockerRuntimeError, PreconditionError
 from pg_stand.locking import serialized
+from pg_stand.redaction import Redactor
 from pg_stand.runtime_common import (
     ACTIVE_LOCK_NETWORK,
     CONFIG_HASH_LABEL,
@@ -32,8 +33,6 @@ from pg_stand.runtime_common import (
     MAJOR_LABEL,
     MANAGED_LABEL,
     NODE_LABEL,
-    PGBOUNCER_SESSION_PORT,
-    PGBOUNCER_TRANSACTION_PORT,
     PGLOG,
     PGWAL,
     PROJECT_LABEL,
@@ -250,13 +249,13 @@ class _StandManagerCore:
             ) from exc
         return True
 
-    def _release_active_lock(self) -> None:
+    def _checked_project_lock(self) -> Any | None:
         lock = self._find_active_lock()
         if lock is None:
-            return
+            return None
         labels = lock.attrs.get("Labels") or {}
         if labels.get(PROJECT_LABEL) != self.config.metadata.name:
-            return
+            return None
         self._assert_resource_labels(
             lock,
             "active stand lock",
@@ -264,6 +263,12 @@ class _StandManagerCore:
             expected_name=lock.name,
             expected_kind="active-lock",
         )
+        return lock
+
+    def _release_active_lock(self) -> None:
+        lock = self._checked_project_lock()
+        if lock is None:
+            return
         self.output(f"RELEASE active_lock={lock.name}")
         lock.remove()
 
@@ -351,6 +356,13 @@ class _StandManagerCore:
             raise DockerRuntimeError(
                 f"existing {label} {resource_name} has an unexpected resource-kind label"
             )
+        if expected_kind == "active-lock" and labels.get(STORAGE_ROOT_LABEL) not in (
+            None,
+            str(self._storage_root()),
+        ):
+            raise DockerRuntimeError(
+                "active lease uses another storage root, use the original profile"
+            )
         if check_hash and labels.get(CONFIG_HASH_LABEL) != self.config.config_hash:
             raise DockerRuntimeError(
                 f"existing {label} was created from a different configuration; "
@@ -364,7 +376,9 @@ class _StandManagerCore:
         return {
             "POSTGRES_DB": postgres.database,
             "POSTGRES_USER": postgres.superuser,
-            "POSTGRES_PASSWORD": self._superuser_password(),
+            # initdb needs only a throwaway password. Once the final server is up
+            # we set the real one via the local socket, outside Docker Config.Env.
+            "POSTGRES_PASSWORD_FILE": "/proc/sys/kernel/random/uuid",
             "POSTGRES_INITDB_ARGS": f"{postgres.initdb_args} --waldir={PGWAL}",
             "PGDATA": pgdata,
             "PG_STAND_TLS_ENABLED": "1" if postgres.tls.enabled else "0",
@@ -383,11 +397,17 @@ class _StandManagerCore:
         container = self._owned_container(node, node_name)
         if container is not None:
             container.reload()
+            self._require_matching_resources(self._container_drift(container, node_name, node))
             self._connect_external_networks(container)
             if container.status != "running":
+                if container.status == "restarting":
+                    container.stop(timeout=30)
+                self._sync_parameter_file(node_name)
                 self.output(f"START node={node_name} container={node.container_name}")
                 container.start()
             return container
+        if self._read_applied_state() and storage.data.is_dir():
+            self._sync_parameter_file(node_name)
         self.output(f"CREATE node={node_name} container={node.container_name}")
         try:
             container = self.client.containers.run(
@@ -397,18 +417,7 @@ class _StandManagerCore:
                 detach=True,
                 environment=self._container_environment(),
                 volumes=self._database_binds(storage),
-                ports={
-                    "5432/tcp": (node.bind_address, node.published_port),
-                    "22/tcp": (node.bind_address, node.ssh_published_port),
-                    f"{PGBOUNCER_SESSION_PORT}/tcp": (
-                        node.bind_address,
-                        node.pgbouncer_session_published_port,
-                    ),
-                    f"{PGBOUNCER_TRANSACTION_PORT}/tcp": (
-                        node.bind_address,
-                        node.pgbouncer_transaction_published_port,
-                    ),
-                },
+                ports=self._node_ports(node),
                 network=network.name,
                 labels=self._labels(node=node_name, resource_kind="stand-node"),
                 hostname=node.container_name,
@@ -437,13 +446,20 @@ class _StandManagerCore:
         environment: dict[str, str] | None = None,
         check: bool = True,
     ) -> str:
-        result = container.exec_run(command, environment=environment)
+        try:
+            result = container.exec_run(command, environment=environment)
+        except DockerException as exc:
+            raise DockerRuntimeError(
+                f"cannot execute {command[0]} in {container.name} ({type(exc).__name__})"
+            ) from None
         output = (result.output or b"").decode("utf-8", errors="replace").strip()
         if check and result.exit_code != 0:
-            raise DockerRuntimeError(
-                f"command failed in {container.name} with exit {result.exit_code}: "
-                f"{shlex.join(command)}\n{output}"
-            )
+            message = f"{command[0]} failed in {container.name} with exit {result.exit_code}"
+            if output and command[0] == "psql":
+                message += ": " + Redactor(self.config.project_directory).text(
+                    output.splitlines()[0]
+                )
+            raise DockerRuntimeError(message)
         return output
 
     def _psql(
@@ -454,26 +470,53 @@ class _StandManagerCore:
         database: str = "postgres",
         synchronous_commit_off: bool = False,
     ) -> str:
-        environment = {"PGPASSWORD": self._superuser_password()}
-        if synchronous_commit_off:
-            environment["PGOPTIONS"] = "-c synchronous_commit=off"
-        return self._exec(
-            container,
-            [
-                "psql",
-                "--set",
-                "ON_ERROR_STOP=1",
-                "--tuples-only",
-                "--no-align",
-                "--username",
-                self.config.postgres.superuser,
-                "--dbname",
-                database,
-                "--command",
-                sql,
-            ],
-            environment=environment,
-        )
+        # Local socket connections use the managed local HBA entry. Never echo
+        # credential-bearing statements in Docker command arguments or failures.
+        options = ["-c synchronous_commit=off"] if synchronous_commit_off else []
+        # Empty PGAPPNAME suppresses psql's client override of application_name.
+        environment = {"PGAPPNAME": ""}
+        command = [
+            "psql",
+            "-X",
+            "--set",
+            "ON_ERROR_STOP=1",
+            "--tuples-only",
+            "--no-align",
+            "--username",
+            self.config.postgres.superuser,
+            "--dbname",
+            database,
+        ]
+        if synchronous_commit_off and re.search(r"(?i)\bpassword\b", sql):
+            options += [
+                "-c log_statement=none",
+                "-c log_min_error_statement=panic",
+                "-c log_min_duration_statement=-1",
+                "-c log_duration=off",
+                "-c auto_explain.log_min_duration=-1",
+                "-c track_activities=off",
+                "-c pg_stat_statements.track=none",
+                "-c debug_print_parse=off",
+                "-c debug_print_rewritten=off",
+                "-c debug_print_plan=off",
+            ]
+            if self.config.postgres.version >= 12:
+                options.append("-c log_transaction_sample_rate=0")
+            if self.config.postgres.version >= 13:
+                options.append("-c log_min_duration_sample=-1")
+            environment["PG_STAND_SQL"] = sql
+            command = [
+                "/bin/sh",
+                "-ec",
+                'printf "%s\\n" "$PG_STAND_SQL" | "$@"',
+                "pg-stand-sql",
+                *command,
+            ]
+        else:
+            command.extend(["--command", sql])
+        if options:
+            environment["PGOPTIONS"] = " ".join(options)
+        return self._exec(container, command, environment=environment)
 
     def _wait_for_postgres(self, container: Any, timeout_seconds: float) -> None:
         deadline = time.monotonic() + timeout_seconds
@@ -482,6 +525,7 @@ class _StandManagerCore:
             container.reload()
             if container.status in {"exited", "dead"}:
                 logs = container.logs(tail=100).decode("utf-8", errors="replace")
+                logs = Redactor(self.config.project_directory).text(logs)
                 raise DockerRuntimeError(
                     f"container {container.name} stopped during startup\n{logs}"
                 )
@@ -513,7 +557,7 @@ exec pg_isready --username "$1" --dbname postgres
                 return
             time.sleep(1.0)
         raise DockerRuntimeError(
-            f"PostgreSQL in {container.name} did not become ready within {timeout_seconds}s: "
+            f"PostgreSQL in {container.name} was unavailable after {timeout_seconds}s: "
             f"{last_output}"
         )
 
@@ -550,30 +594,19 @@ exec pg_isready --username "$1" --dbname postgres
             environment=environment,
         )
 
-    def _wait_for_pgbouncers(self, container: Any, timeout_seconds: float) -> None:
+    def _wait_for_pgbouncers(self, container: Any, node_name: str, timeout_seconds: float) -> None:
         deadline = time.monotonic() + timeout_seconds
-        last_output: dict[str, str] = {}
-        services = {
-            "session": PGBOUNCER_SESSION_PORT,
-            "transaction": PGBOUNCER_TRANSACTION_PORT,
-        }
-        expected = f"{self.config.postgres.database}|{self.config.postgres.superuser}"
-        while time.monotonic() < deadline:
-            ready = True
-            for mode, port in services.items():
-                result = self._pgbouncer_probe(container, port)
-                output = (result.output or b"").decode("utf-8", errors="replace").strip()
-                last_output[mode] = output
-                if result.exit_code != 0 or output != expected:
-                    ready = False
-            if ready:
+        while True:
+            checks = self._node_pgbouncer_health_checks(container, node_name)
+            failures = [item["summary"] for item in checks if item["status"] != "healthy"]
+            if not failures:
                 return
+            if time.monotonic() >= deadline:
+                raise DockerRuntimeError(
+                    f"PgBouncer in {container.name} was unavailable after {timeout_seconds}s: "
+                    + ", ".join(failures)
+                )
             time.sleep(1.0)
-        details = "; ".join(f"{mode}: {output}" for mode, output in last_output.items())
-        raise DockerRuntimeError(
-            f"PgBouncer in {container.name} did not become ready within {timeout_seconds}s: "
-            f"{details}"
-        )
 
     def _ensure_diagnostic_extensions(self, container: Any) -> None:
         self._exec(
@@ -690,28 +723,75 @@ $pg_stand$;
         self._assert_up_configuration_is_applied()
         return self._activate(timeout_seconds=timeout_seconds)
 
-    def _activate(self, *, timeout_seconds: float) -> dict[str, Any]:
+    def _activate(self, *, timeout_seconds: float, image_ready: bool = False) -> dict[str, Any]:
         acquired_lock = self._acquire_active_lock()
         try:
-            self._assert_resource_conflicts()
+            self._require_matching_resources(self._assert_resource_conflicts())
+            self._check_storage_owner()
+            if self._read_applied_state() or self._has_running_owned_nodes():
+                self._assert_existing_credentials()
+            if not image_ready:
+                self._ensure_image()
+                self._validate_startup_parameters()
             result = self._up_locked(timeout_seconds=timeout_seconds)
+            self._require_ready(candidate=True)
             self._record_applied_state()
+            self.output(f"READY project={self.config.metadata.name}")
             return result
         except Exception:
             if acquired_lock and not self._has_running_owned_nodes():
                 self._release_active_lock()
             raise
 
-    def _up_locked(self, *, timeout_seconds: float) -> dict[str, Any]:
+    def _postgres_command(self, name: str) -> list[str]:
+        build_command = {
+            "primary": primary_postgres_command,
+            "standby": standby_postgres_command,
+            "logical": logical_postgres_command,
+        }[name]
+        return build_command(self.config)
+
+    def _start_node(self, name: str, node: NodeConfig, network: Any, timeout: float) -> Any:
+        container = self._ensure_database_container(
+            node_name=name,
+            node=node,
+            storage=self._node_storage(name),
+            network=network,
+            command=self._postgres_command(name),
+        )
+        self._wait_for_postgres(container, timeout)
+        if name != "standby":
+            self._ensure_superuser_password(container)
+            self._ensure_application_databases(container)
+        self._ensure_node_parameters(container, name, timeout)
+        if name == "standby":
+            self._wait_for_recovery(container, timeout)
+        else:
+            self._ensure_diagnostic_extensions(container)
+        self._wait_for_pgbouncers(container, name, timeout)
+        return container
+
+    def _assert_existing_credentials(self) -> None:
         credential_state = credentials_status(self.config.project_directory)
         credentials_ready = all(
             credential_state[name]["state"] == "ready" for name in ("ssh", "tls", "database")
         )
-        if not credentials_ready and self._has_running_owned_nodes():
+        if not credentials_ready:
             raise DockerRuntimeError(
-                "credentials are missing or incomplete while stand containers are running; "
+                "credentials are missing or incomplete for an existing stand; "
                 "restore .pg_stand/credentials or recreate the stand with cleared data"
             )
+        self._database_accounts()
+
+    def _check_node_operation(self) -> None:
+        self._ping()
+        self._assert_current_stand_is_active()
+        self._assert_up_configuration_is_applied()
+        self._check_storage_owner()
+        self._assert_existing_credentials()
+        self._require_matching_resources(self._assert_resource_conflicts())
+
+    def _up_locked(self, *, timeout_seconds: float) -> dict[str, Any]:
         replication = self.config.topology.replication
         ensure_credentials(
             self.config.project_directory,
@@ -721,23 +801,9 @@ $pg_stand$;
             ),
             output=self.output,
         )
-        self._ensure_image()
         self._prepare_storage()
         network = self._ensure_network()
-        primary = self._ensure_database_container(
-            node_name="primary",
-            node=self.config.primary,
-            storage=self._node_storage("primary"),
-            network=network,
-            command=primary_postgres_command(self.config),
-        )
-        self._wait_for_postgres(primary, timeout_seconds)
-        self._ensure_superuser_password(primary)
-        self._ensure_application_databases(primary)
-        if self._ensure_node_parameters(primary, "primary", timeout_seconds):
-            self.output("APPLY node=primary postgres_parameters=restart")
-        self._ensure_diagnostic_extensions(primary)
-        self._wait_for_pgbouncers(primary, timeout_seconds)
+        primary = self._start_node("primary", self.config.primary, network, timeout_seconds)
         result: dict[str, Any] = {
             "project": self.config.metadata.name,
             "postgres_version": self.config.postgres.version,
@@ -749,8 +815,6 @@ $pg_stand$;
             "primary": asdict(self.config.primary),
         }
         if not self.config.is_replicated:
-            primary_port = self.config.primary.published_port
-            self.output(f"READY project={self.config.metadata.name} primary_port={primary_port}")
             return result
 
         self._configure_replication_access(primary)
@@ -759,17 +823,7 @@ $pg_stand$;
             raise DockerRuntimeError("physical standby configuration is incomplete")
         standby_storage = self._node_storage("standby")
         self._prepare_standby_data(primary, standby_storage, network)
-        standby_container = self._ensure_database_container(
-            node_name="standby",
-            node=standby,
-            storage=standby_storage,
-            network=network,
-            command=standby_postgres_command(self.config),
-        )
-        self._wait_for_postgres(standby_container, timeout_seconds)
-        self._ensure_node_parameters(standby_container, "standby", timeout_seconds)
-        self._wait_for_recovery(standby_container, timeout_seconds)
-        self._wait_for_pgbouncers(standby_container, timeout_seconds)
+        self._start_node("standby", standby, network, timeout_seconds)
         replication_state = self._apply_replication_mode(primary, timeout_seconds)
         result["standby"] = asdict(standby)
         result["replication"] = replication_state
@@ -777,19 +831,7 @@ $pg_stand$;
             logical = self.config.logical
             if logical is None:
                 raise DockerRuntimeError("logical replica configuration is incomplete")
-            logical_container = self._ensure_database_container(
-                node_name="logical",
-                node=logical,
-                storage=self._node_storage("logical"),
-                network=network,
-                command=logical_postgres_command(self.config),
-            )
-            self._wait_for_postgres(logical_container, timeout_seconds)
-            self._ensure_superuser_password(logical_container)
-            self._ensure_application_databases(logical_container)
-            self._ensure_node_parameters(logical_container, "logical", timeout_seconds)
-            self._ensure_diagnostic_extensions(logical_container)
-            self._wait_for_pgbouncers(logical_container, timeout_seconds)
+            logical_container = self._start_node("logical", logical, network, timeout_seconds)
             logical_state = self._configure_logical_replication(
                 primary,
                 logical_container,
@@ -797,20 +839,6 @@ $pg_stand$;
             )
             result["logical"] = asdict(logical)
             result["logical_replication"] = logical_state
-        replication = self.config.topology.replication
-        if replication is None:
-            raise DockerRuntimeError("replication configuration is incomplete")
-        replication_mode = replication.mode
-        primary_port = self.config.primary.published_port
-        self.output(
-            f"READY project={self.config.metadata.name} mode={replication_mode} "
-            f"primary_port={primary_port} standby_port={standby.published_port}"
-            + (
-                f" logical_port={self.config.logical.published_port}"
-                if self.config.logical is not None
-                else ""
-            )
-        )
         return result
 
     def _owned_container(
@@ -857,8 +885,8 @@ $pg_stand$;
         values = ",".join(_sql_literal(name) for name in sorted(names))
         output = self._psql(
             container,
-            "select name || '|' || context from pg_catalog.pg_settings "
-            f"where name in ({values}) order by name",
+            "select lower(name) || '|' || context from pg_catalog.pg_settings "
+            f"where lower(name) in ({values}) order by name",
         )
         contexts = dict(line.split("|", 1) for line in output.splitlines() if "|" in line)
         missing = sorted(names - contexts.keys())
@@ -875,79 +903,38 @@ $pg_stand$;
         mode: str,
         timeout_seconds: float = 180.0,
         stop_timeout_seconds: int = 30,
+        plan_hash: str | None = None,
     ) -> dict[str, Any]:
-        self._ping()
-        state = self._read_applied_state()
-        if state is None:
-            raise DockerRuntimeError("no applied configuration state; run up first")
-        if state.get("identity_signature") != self._identity_signature():
-            raise DockerRuntimeError(
-                "stand identity fields changed; use the old configuration to run down before "
-                "deploying the new identity"
-            )
-        if mode == "restart":
-            self.down(clear_data=False, timeout_seconds=stop_timeout_seconds)
-            result = self._activate(timeout_seconds=timeout_seconds)
-            return {"mode": mode, "project": self.config.metadata.name, "stand": result}
-        if mode != "reload":
+        if mode not in {"reload", "restart"}:
             raise DockerRuntimeError(f"unknown apply mode: {mode}")
-        if state.get("non_parameter_signature") != self._configuration_signature(
-            include_parameters=False
-        ):
-            raise DockerRuntimeError(
-                "the configuration includes container, topology, image, or resource changes; "
-                "use apply --restart"
-            )
-        self._assert_current_stand_is_active()
-        previous_parameters = state.get("parameters") or {}
-        if not isinstance(previous_parameters, dict):
-            raise DockerRuntimeError("applied parameter state is invalid; use apply --restart")
-        changed_names = {
-            name
-            for name in set(previous_parameters) | set(self.config.postgres.parameters)
-            if previous_parameters.get(name) != self.config.postgres.parameters.get(name)
-        }
-        primary = self._owned_container(self.config.primary, "primary")
-        if primary is None:
-            raise DockerRuntimeError("primary container does not exist; run up first")
-        contexts = self._parameter_contexts(primary, changed_names)
-        restart_parameters = sorted(
-            name for name, context in contexts.items() if context == "postmaster"
-        )
-        internal_parameters = sorted(
-            name for name, context in contexts.items() if context == "internal"
-        )
-        if internal_parameters:
-            raise DockerRuntimeError(
-                "read-only PostgreSQL parameters cannot be applied: "
-                + ", ".join(internal_parameters)
-            )
-        if restart_parameters:
-            raise DockerRuntimeError(
-                "PostgreSQL parameters require restart: " + ", ".join(restart_parameters)
-            )
-        applied_nodes = []
-        for name, node in self._configured_nodes():
-            container = self._owned_container(node, name)
-            if container is None:
-                raise DockerRuntimeError(f"{name} container does not exist; run up first")
-            container.reload()
-            if container.status != "running":
-                raise DockerRuntimeError(f"{name} container is not running")
-            file_changed = self._sync_parameter_file(name)
-            reloaded = self._psql(container, "select pg_catalog.pg_reload_conf()") == "t"
-            applied_nodes.append({"node": name, "file_changed": file_changed, "reloaded": reloaded})
-        self._record_applied_state()
-        return {
-            "mode": mode,
-            "project": self.config.metadata.name,
-            "changed_parameters": sorted(changed_names),
-            "nodes": applied_nodes,
-        }
+        plan = self.plan(requested_mode=mode)
+        if plan_hash is not None and plan["plan_hash"] != plan_hash:
+            raise PreconditionError("stale plan: review the current stand plan")
+        if plan["required_action"] == "blocked":
+            raise PreconditionError(plan["reason"])
+        if not plan["can_apply"]:
+            raise DockerRuntimeError(plan["reason"])
+        if mode == "restart":
+            result = self._replace_containers(timeout_seconds, stop_timeout_seconds)
+            return {"mode": mode, "project": self.config.metadata.name, "stand": result}
+        return self._reload_parameters(plan, timeout_seconds)
+
+    @serialized
+    def restart(self, *, timeout_seconds: float, stop_timeout_seconds: int) -> dict[str, Any]:
+        self._assert_up_configuration_is_applied()
+        self._check_storage_owner()
+        self._require_matching_resources(self._assert_resource_conflicts())
+        if self._read_applied_state() or self._has_running_owned_nodes():
+            self._assert_existing_credentials()
+        self._ensure_image()
+        self._validate_startup_parameters()
+        self.stop(timeout_seconds=stop_timeout_seconds)
+        return self._activate(timeout_seconds=timeout_seconds, image_ready=True)
 
     @serialized
     def stop(self, *, timeout_seconds: int = 30) -> None:
         self._ping()
+        self._checked_project_lock()
         for node_name, node in self._configured_nodes():
             container = self._owned_container(node, node_name, check_hash=False)
             if container is None:
@@ -967,8 +954,9 @@ $pg_stand$;
         release_lock: bool = True,
     ) -> None:
         self._ping()
+        self._checked_project_lock()
         if clear_data:
-            self._assert_storage_unshared()
+            self._check_clean_target()
             self._acquire_active_lock()
         helper_name = f"{self.config.metadata.name}-standby-bootstrap{MANAGED_RESOURCE_SUFFIX}"
         self._remove_stale_helper(helper_name, check_hash=False)
@@ -1007,8 +995,32 @@ $pg_stand$;
         timeout_seconds: float = 180.0,
         stop_timeout_seconds: int = 30,
     ) -> dict[str, Any]:
+        if not clear_data:
+            self._assert_up_configuration_is_applied()
+            self._check_storage_owner()
+            if self._read_applied_state():
+                self._assert_existing_credentials()
+        self._assert_resource_conflicts()
+        return self._replace_containers(
+            timeout_seconds, stop_timeout_seconds, clear_data=clear_data
+        )
+
+    def _replace_containers(
+        self, timeout_seconds: float, stop_timeout_seconds: int, *, clear_data: bool = False
+    ) -> dict[str, Any]:
+        # Resolve the configured image before interrupting the running stand.
+        if clear_data:
+            self._check_clean_target()
+        self._ensure_image()
+        self._validate_startup_parameters()
+        state = self._read_applied_state() if not clear_data else None
         self.down(clear_data=clear_data, timeout_seconds=stop_timeout_seconds)
-        return self.up(timeout_seconds=timeout_seconds)
+        try:
+            return self._activate(timeout_seconds=timeout_seconds, image_ready=True)
+        except Exception as exc:
+            if state is not None and isinstance(state.get("parameters"), dict):
+                self._restore_parameter_files(state["parameters"], exc)
+            raise
 
 
 class StandManager(

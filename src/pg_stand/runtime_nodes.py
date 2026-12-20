@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
-import io
+import heapq
 import os
 import shutil
 import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any
@@ -16,11 +21,29 @@ from pg_stand.config import NodeConfig
 from pg_stand.credentials import credential_paths
 from pg_stand.errors import DockerRuntimeError
 from pg_stand.locking import serialized
+from pg_stand.redaction import Redactor
 from pg_stand.runtime_common import (
     PGLOG,
     postgres_data_paths,
-    standby_postgres_command,
 )
+
+_CSV_LOCK = threading.Lock()
+
+
+def _csv_rows(lines: Iterator[str]) -> Iterator[list[str]]:
+    # PostgreSQL query and context fields routinely exceed csv's 128 KiB
+    # default. Limit changes to parsing a record, including multiline fields.
+    reader = csv.reader(lines)
+    while True:
+        with _CSV_LOCK:
+            previous = csv.field_size_limit(sys.maxsize)
+            try:
+                row = next(reader, None)
+            finally:
+                csv.field_size_limit(previous)
+        if row is None:
+            return
+        yield row
 
 
 class NodeOperationsMixin:
@@ -96,18 +119,19 @@ class NodeOperationsMixin:
         timeout_seconds: float = 180.0,
         stop_timeout_seconds: int = 30,
     ) -> dict[str, Any]:
-        self._ping()
-        self._assert_current_stand_is_active()
-        self._assert_up_configuration_is_applied()
+        self._check_node_operation()
         node = self._node_by_name(node_name)
         if node is None:
             raise DockerRuntimeError(f"node {node_name} is not configured")
         container = self._owned_container(node, node_name)
         if container is None:
             raise DockerRuntimeError(f"container {node.container_name} does not exist")
+        self._validate_startup_parameters()
+        self._sync_parameter_file(node_name)
         self.output(f"RESTART node={node_name} container={node.container_name}")
         container.restart(timeout=stop_timeout_seconds)
         self._wait_for_postgres(container, timeout_seconds)
+        self._wait_for_pgbouncers(container, node_name, timeout_seconds)
         if node_name == "standby":
             self._wait_for_recovery(container, timeout_seconds)
         replication: dict[str, Any] | None = None
@@ -115,8 +139,6 @@ class NodeOperationsMixin:
             primary = self._owned_container(self.config.primary, "primary")
             if primary is None:
                 raise DockerRuntimeError("primary container does not exist; run up first")
-            if node_name == "primary":
-                self._wait_for_postgres(primary, timeout_seconds)
             replication = self._apply_replication_mode(primary, timeout_seconds)
         logical_state: dict[str, Any] | None = None
         if self.config.has_logical_replica and node_name in {"primary", "logical"}:
@@ -127,6 +149,7 @@ class NodeOperationsMixin:
             if logical is None:
                 raise DockerRuntimeError("logical container does not exist; run up first")
             logical_state = self._wait_for_logical_replication(logical, timeout_seconds)
+        self._require_ready()
         return {
             "project": self.config.metadata.name,
             "node": node_name,
@@ -142,9 +165,7 @@ class NodeOperationsMixin:
         timeout_seconds: float = 180.0,
         stop_timeout_seconds: int = 30,
     ) -> dict[str, Any]:
-        self._ping()
-        self._assert_current_stand_is_active()
-        self._assert_up_configuration_is_applied()
+        self._check_node_operation()
         standby_config = self.config.standby
         replication = self.config.topology.replication
         if standby_config is None or replication is None:
@@ -156,40 +177,39 @@ class NodeOperationsMixin:
         primary.reload()
         if primary.status != "running":
             raise DockerRuntimeError("primary container is not running")
-        if replication.mode == "sync":
-            self._psql(
-                primary,
-                "alter system set synchronous_standby_names = ''",
-                synchronous_commit_off=True,
-            )
-            self._psql(
-                primary,
-                "select pg_catalog.pg_reload_conf()",
-                synchronous_commit_off=True,
-            )
-        standby.reload()
-        if standby.status not in {"created", "exited", "dead"}:
-            self.output(f"STOP node=standby container={standby_config.container_name}")
-            standby.stop(timeout=stop_timeout_seconds)
-        self.output(f"REMOVE node=standby container={standby_config.container_name}")
-        standby.remove(force=False, v=True)
-        self._clean_node_storage("standby")
-        self._prepare_storage()
+        self._check_clean_target()
         network = self._find_owned_network(self.config.docker.network_name)
         if network is None:
             raise DockerRuntimeError("managed stand network does not exist; run up")
-        self._prepare_standby_data(primary, self._node_storage("standby"), network)
-        standby = self._ensure_database_container(
-            node_name="standby",
-            node=standby_config,
-            storage=self._node_storage("standby"),
-            network=network,
-            command=standby_postgres_command(self.config),
-        )
-        self._wait_for_postgres(standby, timeout_seconds)
-        self._ensure_node_parameters(standby, "standby", timeout_seconds)
-        self._wait_for_recovery(standby, timeout_seconds)
-        state = self._apply_replication_mode(primary, timeout_seconds)
+        try:
+            if replication.mode == "sync":
+                self._set_sync_names(primary, "")
+            standby.reload()
+            if standby.status not in {"created", "exited", "dead"}:
+                self.output(f"STOP node=standby container={standby_config.container_name}")
+                standby.stop(timeout=stop_timeout_seconds)
+            self.output(f"REMOVE node=standby container={standby_config.container_name}")
+            standby.remove(force=False, v=True)
+            self._clean_node_storage("standby")
+            self._prepare_storage()
+            self._prepare_standby_data(primary, self._node_storage("standby"), network)
+            self._start_node("standby", standby_config, network, timeout_seconds)
+            state = self._apply_replication_mode(primary, timeout_seconds)
+        except BaseException as exc:
+            if replication.mode == "sync":
+                try:
+                    self._set_sync_names(primary, f"FIRST 1 ({replication.application_name})")
+                except Exception as restore:
+                    raise DockerRuntimeError(
+                        "standby rebuild failed and synchronous mode could not be restored; "
+                        "check synchronous_standby_names on the primary immediately"
+                    ) from restore
+                raise DockerRuntimeError(
+                    "standby rebuild failed; synchronous mode restored, commits may wait "
+                    "until the standby reconnects. Inspect status and recover with up"
+                ) from exc
+            raise
+        self._require_ready()
         return {
             "project": self.config.metadata.name,
             "node": "standby",
@@ -305,7 +325,39 @@ class NodeOperationsMixin:
             check=False,
         ).returncode
 
-    def logs(self, node_name: str, *, follow: bool = False, tail: int = 200) -> None:
+    def _log_lines(self, container: Any, script: str, environment: dict[str, str]) -> Iterator[str]:
+        api = self.client.api
+        execution = api.exec_create(
+            container.id, ["/bin/sh", "-ceu", script], environment=environment
+        )["Id"]
+        chunks = api.exec_start(execution, stream=True, demux=True)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        buffered = []
+        try:
+            for stdout, stderr in chunks:
+                if stderr:
+                    raise DockerRuntimeError(f"cannot read PostgreSQL CSV logs on {container.name}")
+                parts = decoder.decode(stdout or b"").split("\n")
+                for part in parts[:-1]:
+                    buffered.append(part)
+                    yield "".join(buffered) + "\n"
+                    buffered.clear()
+                if parts[-1]:
+                    buffered.append(parts[-1])
+            status = api.exec_inspect(execution)["ExitCode"]
+            if status != 0:
+                raise DockerRuntimeError(
+                    f"reading logs on {container.name} failed with status {status}"
+                )
+            last = "".join(buffered) + decoder.decode(b"", final=True)
+            if last:
+                yield last
+        finally:
+            close = getattr(chunks, "close", None)
+            if close:
+                close()
+
+    def _log_container(self, node_name: str) -> Any:
         node = self._node_by_name(node_name)
         if node is None:
             raise DockerRuntimeError(f"node {node_name} is not configured")
@@ -315,6 +367,10 @@ class NodeOperationsMixin:
         container.reload()
         if container.status != "running":
             raise DockerRuntimeError(f"container {node.container_name} is not running")
+        return container
+
+    def logs(self, node_name: str, *, follow: bool = False, tail: int = 200) -> None:
+        container = self._log_container(node_name)
         script = r"""
 set -eu
 latest=""
@@ -328,43 +384,58 @@ if [ -z "$latest" ]; then
   echo "no PostgreSQL CSV log files found in $PGLOG" >&2
   exit 3
 fi
-if [ "$FOLLOW" = "1" ]; then
-  exec tail -n "$TAIL" -F "$latest"
+if [ "$FOLLOW" != "1" ]; then
+  exec tail -n "$TAIL" "$latest"
 fi
-exec tail -n "$TAIL" "$latest"
+# A bounded exec per poll leaves no tail process behind on disconnect.
+size=$(stat -c %s "$latest")
+printf '%s|%s\n' "$size" "$latest"
+if [ -z "$PREVIOUS" ]; then
+  head -c "$size" "$latest" | tail -n "$TAIL"
+else
+  offset=$OFFSET
+  if [ "$PREVIOUS" != "$latest" ]; then
+    if [ -f "$PREVIOUS" ]; then
+      tail -c "+$((offset + 1))" "$PREVIOUS"
+    fi
+    offset=0
+  fi
+  if [ "$offset" -gt "$size" ]; then offset=0; fi
+  if [ "$size" -gt "$offset" ]; then
+    dd if="$latest" bs=65536 iflag=skip_bytes,count_bytes \
+      skip="$offset" count="$((size-offset))" status=none
+  fi
+fi
 """.strip()
         pgdata, _ = postgres_data_paths(self.config.postgres.version)
-        result = container.exec_run(
-            ["/bin/sh", "-ceu", script],
-            environment={
-                "PGDATA": pgdata,
-                "PGLOG": PGLOG,
-                "TAIL": str(tail),
-                "FOLLOW": "1" if follow else "0",
-            },
-            stream=follow,
-        )
-        if follow:
-            for chunk in result.output:
-                print(chunk.decode("utf-8", errors="replace"), end="")
-        else:
-            output = (result.output or b"").decode("utf-8", errors="replace")
-            if result.exit_code != 0:
-                raise DockerRuntimeError(
-                    f"cannot read PostgreSQL logs from {container.name}: {output.strip()}"
-                )
-            print(output, end="")
+        redactor = Redactor(self.config.project_directory)
+        environment = {
+            "PGDATA": pgdata,
+            "PGLOG": PGLOG,
+            "TAIL": str(tail),
+            "FOLLOW": "1" if follow else "0",
+        }
+        environment.update(PREVIOUS="", OFFSET="0")
+        partial = ""
+        while True:
+            lines = self._log_lines(container, script, environment)
+            if follow:
+                size, _, path = next(lines, "").rstrip("\n").partition("|")
+                if not size.isdecimal() or not path.startswith(PGLOG + "/postgresql-"):
+                    raise DockerRuntimeError("invalid active CSV log position")
+                environment.update(PREVIOUS=path, OFFSET=size)
+            for line in lines:
+                if follow and not line.endswith("\n"):
+                    partial += line
+                    continue
+                print(redactor.text(partial + line), end="", flush=follow)
+                partial = ""
+            if not follow:
+                return
+            time.sleep(1)
 
-    def _csv_log_records(self, node_name: str) -> list[dict[str, Any]]:
-        node = self._node_by_name(node_name)
-        if node is None:
-            raise DockerRuntimeError(f"node {node_name} is not configured")
-        container = self._owned_container(node, node_name)
-        if container is None:
-            raise DockerRuntimeError(f"container {node.container_name} does not exist")
-        container.reload()
-        if container.status != "running":
-            raise DockerRuntimeError(f"container {node.container_name} is not running")
+    def _csv_log_records(self, node_name: str) -> Iterator[dict[str, Any]]:
+        container = self._log_container(node_name)
         script = r"""
 set -eu
 found=0
@@ -375,42 +446,33 @@ for file in "$PGLOG"/postgresql-*.csv; do
   fi
 done
 if [ "$found" -eq 0 ]; then
+  echo "no CSV logs" >&2
   exit 3
 fi
 """.strip()
-        result = container.exec_run(
-            ["/bin/sh", "-ceu", script],
-            environment={"PGLOG": PGLOG},
-        )
-        output = (result.output or b"").decode("utf-8", errors="replace")
-        if result.exit_code != 0:
-            raise DockerRuntimeError(f"no PostgreSQL CSV log files found for {node_name}")
-        records: list[dict[str, Any]] = []
-        for row in csv.reader(io.StringIO(output)):
+        lines = self._log_lines(container, script, {"PGLOG": PGLOG})
+        for row in _csv_rows(lines):
             if len(row) < 14:
                 continue
-            records.append(
-                {
-                    "node": node_name,
-                    "log_time": row[0],
-                    "user": row[1],
-                    "database": row[2],
-                    "process_id": row[3],
-                    "connection_from": row[4],
-                    "session_id": row[5],
-                    "command_tag": row[7],
-                    "severity": row[11],
-                    "sqlstate": row[12],
-                    "message": row[13],
-                    "detail": row[14] if len(row) > 14 else "",
-                    "hint": row[15] if len(row) > 15 else "",
-                    "context": row[18] if len(row) > 18 else "",
-                    "query": row[19] if len(row) > 19 else "",
-                    "application_name": row[22] if len(row) > 22 else "",
-                    "backend_type": row[23] if len(row) > 23 else "",
-                }
-            )
-        return records
+            yield {
+                "node": node_name,
+                "log_time": row[0],
+                "user": row[1],
+                "database": row[2],
+                "process_id": row[3],
+                "connection_from": row[4],
+                "session_id": row[5],
+                "command_tag": row[7],
+                "severity": row[11],
+                "sqlstate": row[12],
+                "message": row[13],
+                "detail": row[14] if len(row) > 14 else "",
+                "hint": row[15] if len(row) > 15 else "",
+                "context": row[18] if len(row) > 18 else "",
+                "query": row[19] if len(row) > 19 else "",
+                "application_name": row[22] if len(row) > 22 else "",
+                "backend_type": row[23] if len(row) > 23 else "",
+            }
 
     @staticmethod
     def _log_timestamp(value: str) -> datetime | None:
@@ -458,41 +520,51 @@ fi
             raise DockerRuntimeError(f"unknown PostgreSQL severity: {severity}")
         minimum_severity = severity_order[severity.upper()] if severity else None
         selected = self._configured_node_names() if node_name == "all" else [node_name]
-        records: list[dict[str, Any]] = []
-        for selected_node in selected:
-            records.extend(self._csv_log_records(selected_node))
+        if tail == 0:
+            return []
         needle = contains.casefold() if contains else None
-        filtered: list[dict[str, Any]] = []
-        for record in records:
-            timestamp = self._log_timestamp(record["log_time"])
-            if since is not None and (timestamp is None or timestamp < since):
-                continue
-            if until is not None and (timestamp is None or timestamp > until):
-                continue
-            if (
-                minimum_severity is not None
-                and severity_order.get(record["severity"], 0) < minimum_severity
-            ):
-                continue
-            if (
-                backend_type is not None
-                and record["backend_type"].casefold() != backend_type.casefold()
-            ):
-                continue
-            if needle is not None:
-                haystack = "\n".join(
-                    str(record[key]) for key in ("message", "detail", "hint", "context", "query")
-                ).casefold()
-                if needle not in haystack:
+
+        def matching():
+            records = (r for node in selected for r in self._csv_log_records(node))
+            for index, record in enumerate(records):
+                timestamp = self._log_timestamp(record["log_time"])
+                if since is not None and (timestamp is None or timestamp < since):
                     continue
-            record["_timestamp"] = timestamp or datetime.min.replace(tzinfo=timezone.utc)
-            filtered.append(record)
-        filtered.sort(key=lambda item: (item["_timestamp"], item["node"], item["session_id"]))
-        if tail >= 0:
-            filtered = filtered[-tail:] if tail else []
-        for record in filtered:
-            record.pop("_timestamp", None)
-        return filtered
+                if until is not None and (timestamp is None or timestamp > until):
+                    continue
+                if (
+                    minimum_severity is not None
+                    and severity_order.get(record["severity"], 0) < minimum_severity
+                ):
+                    continue
+                if (
+                    backend_type is not None
+                    and record["backend_type"].casefold() != backend_type.casefold()
+                ):
+                    continue
+                if needle is not None:
+                    haystack = "\n".join(
+                        str(record[key])
+                        for key in ("message", "detail", "hint", "context", "query")
+                    ).casefold()
+                    if needle not in haystack:
+                        continue
+                yield (
+                    timestamp or datetime.min.replace(tzinfo=timezone.utc),
+                    record["node"],
+                    record["session_id"],
+                    index,
+                    record,
+                )
+
+        try:
+            ordered = (
+                reversed(heapq.nlargest(tail, matching())) if tail >= 0 else sorted(matching())
+            )
+        except csv.Error as exc:
+            raise DockerRuntimeError(f"invalid PostgreSQL CSV log: {exc}") from exc
+        redactor = Redactor(self.config.project_directory)
+        return [redactor.result(row[-1]) for row in ordered]
 
     def sql(self, node_name: str, statement: str, *, database: str | None = None) -> str:
         node = self._node_by_name(node_name)

@@ -217,14 +217,18 @@ configs/primary-standby-sync.yaml
 configs/primary-standby-sync-logical.yaml
 ```
 
-Set the PostgreSQL major in `spec.postgres.version` or override it for one command:
+The bundled profiles default to PostgreSQL 18. Set `spec.postgres.version` in the YAML
+or override it for one command. This example starts a fresh PostgreSQL 19 stand.
 
 ```bash
 pg-stand \
   -c configs/primary-standby-async.yaml \
-  --pg-version 18 \
+  --pg-version 19 \
   up
 ```
+
+Repeat the override for subsequent commands on that stand. Changing the major does
+not upgrade an existing data directory.
 
 By default, `pg-stand` builds `pg-stand/postgres:<version>-pg-stand-managed` on top of an
 official PostgreSQL image. Both the fixed tag suffix and mandatory image ownership labels are
@@ -236,8 +240,8 @@ an unmodified `postgres:<version>` image is not sufficient.
 
 ## PostgreSQL versions and diagnostic images
 
-PostgreSQL majors 10 through 18 are supported. A single universal Dockerfile is deliberately
-avoided; the runtime selects a compatible image family automatically.
+PostgreSQL majors 10 through 19 are supported. The runtime selects a compatible
+Dockerfile and passes the requested major to the build.
 
 | PostgreSQL | Dockerfile | Version-specific behavior |
 |---|---|---|
@@ -281,10 +285,10 @@ runtime and keep it compatible with the selected PostgreSQL major.
 |---|---|
 | PostgreSQL | Matching server and client tools, including `psql`, `pg_dump`, `pg_restore`, `pg_basebackup`, `initdb`, and `pg_config`; the `postgres` OS account and `/var/run/postgresql` socket directory |
 | Diagnostics | `pg_stat_statements`, `pg_wait_sampling`, `pg_buffercache`, `pg_stat_kcache`, and `auto_explain`, built for that major; the managed preload list cannot be disabled |
-| Entrypoint | Preserve `/usr/local/bin/pg-stand-entrypoint` and the official `/usr/local/bin/docker-entrypoint.sh` interface, including `POSTGRES_*`, `PGDATA`, initdb arguments, and initialization scripts |
+| Entrypoint | Preserve `/usr/local/bin/pg-stand-entrypoint` and the official `/usr/local/bin/docker-entrypoint.sh` interface, including `POSTGRES_PASSWORD_FILE`, `PGDATA`, initdb arguments and initialization scripts. Rebuild older pg_maker runtimes with the updated pg_play bootstrap |
 | Services | `/usr/local/bin/pg-stand-pgbouncer` with both pool modes, plus key-only root SSH on port 22; managed images currently supply PgBouncer 1.26.1 |
 | Privileges and tools | Start the entrypoint and storage/bootstrap helpers as root, then run PostgreSQL as `postgres`; retain `/bin/sh`, `runuser`, and the filesystem utilities supplied by the bundled image |
-| Storage | PostgreSQL 10–17 use `/var/lib/postgresql/data`; 18 uses `/var/lib/postgresql/18/docker` under the `/var/lib/postgresql` mount. WAL and logs use `/pgwal` and `/pglog` |
+| Storage | PostgreSQL 10–17 use `/var/lib/postgresql/data`. Versions 18–19 use `/var/lib/postgresql/<major>/docker` under the `/var/lib/postgresql` mount. WAL and logs use `/pgwal` and `/pglog` |
 | Credentials | Consume read-only `/pg-stand-ssh-source` and, with TLS, `/pg-stand-tls-source`; install runtime TLS files under `/pg-stand-tls` with the expected ownership and modes; preserve managed HBA and certificate identity mappings |
 
 The simplest extension path is to build a managed image for the desired major, then derive
@@ -319,10 +323,11 @@ This includes `log_min_duration_statement`, `log_statement`, `log_min_messages`,
 the selected PostgreSQL major. Defaults and overrides live in the managed include file, so
 reloadable changes work through `apply --reload`.
 
-The profile is version-aware: PostgreSQL 18 uses the empty-list form of its string-valued
-`log_connections`, while older majors use boolean `off`. Parameters unavailable on old majors
-are never passed to them. The `logs` command reads the active CSV file recorded by
-`current_logfiles`.
+PostgreSQL 18 and 19 use an empty list for `log_connections`. PostgreSQL 10–17 use
+boolean `off`. Parameters unavailable on old majors are never passed to them.
+Raw single-node `logs` uses the CSV path in `current_logfiles`, falling back to the
+most recent matching file. Filtered, structured and multi-node queries read retained
+`postgresql-*.csv` files.
 
 Managed builds validate image-schema, family, major, and base-image labels. Changing
 `base_image` therefore cannot silently reuse an incompatible local image with the same tag.
@@ -358,9 +363,10 @@ pg-stand --tls -c configs/primary-standby-sync-logical.yaml down
 ```
 
 `--no-tls` explicitly overrides a profile that enables TLS. Because TLS changes container
-identity and PostgreSQL startup settings, do not mix TLS and non-TLS invocations for one active
-stand. For regular repeated use, setting `spec.postgres.tls.enabled: true` in the chosen profile
-is less error-prone than repeating the CLI override.
+identity and PostgreSQL startup settings, review the target mode with `plan`, then use
+`apply --restart` with that mode. For example, to disable TLS on an existing TLS profile,
+use `pg-stand --no-tls -c configs/single.yaml apply --restart`. Keep using the same override
+or save the new mode in the profile.
 
 In TLS mode every TCP connection must use TLS and present a client certificate signed by the
 locally generated test CA. Plain TCP, TLS without a client certificate, and password-only TCP
@@ -402,8 +408,8 @@ and is not retained.
                                       `--> /pg-stand-tls (private keys mode 0600)
 ```
 
-A partially present credential set is rejected rather than silently rotating database
-passwords, the CA, or the SSH identity of an existing cluster. Certificate identity maps allow
+Existing stands require complete credential sets. Restore missing credentials from a
+matching backup before restarting. Certificate identity maps allow
 the generated certificate common names to work with custom declarative role names. These
 credentials are for disposable local stands and must never be reused in production.
 
@@ -424,6 +430,8 @@ under `spec.storage.root_directory`, which must resolve inside the project direc
 │   ├── ssh/
 │   └── tls/
 └── <stand>/
+    ├── .pg-stand-owner.json
+    ├── .pg-stand-applied.json
     ├── primary/
     │   ├── data/
     │   ├── wal/
@@ -457,9 +465,17 @@ pg-stand -c CONFIG storage clean
 ```
 
 `storage status` reports absolute host paths, bytes, file counts, and the major read from
-`PG_VERSION`. `storage usage` adds per-node totals and host filesystem capacity. `storage clean`
-permanently clears data, WAL, and logs, and refuses to run while stand containers exist. A safe
-explicit sequence is:
+`PG_VERSION`. `storage usage` adds per-node totals and host filesystem capacity. Measurements
+use a local image and read-only mounts. Missing directories stay absent. Check
+`measurement_error` before using totals when the image or part of a node is missing.
+
+`storage clean` permanently removes only the configured nodes' data, WAL and logs, plus
+the applied-state record. It leaves the ownership marker and empty node directories in place.
+It requires absent containers and a local image for nonempty nodes. All destructive paths
+check ownership, symlinks, unknown entries at the stand and node roots, and overlapping
+mounts before removal. See [recovery](docs/recovery.md) for existing v2 projects.
+
+To keep the credentials while clearing the selected profile, run these commands in order.
 
 ```bash
 pg-stand -c CONFIG down
@@ -517,7 +533,9 @@ and log directories, and performs a fresh `up`. `down --clear-data` performs the
 without starting the stand again.
 
 `up` is idempotent. Existing resources are reused only when ownership labels and the resolved
-configuration match. Unowned resources are never overwritten. A major-version mismatch in
+configuration match. A conflicting lease or data mount blocks reuse. When the live
+image, ports or limits differ, inspect `resource_drift` in the plan and review a restart.
+Unowned resources are never overwritten. A major-version mismatch in
 `PG_VERSION` is blocked because it requires `pg_upgrade` or an explicit
 `recreate --clear-data`.
 
@@ -573,10 +591,14 @@ the required ownership labels and managed name suffix.
 
 `health` verifies the active lease, desired/applied configuration, container and PostgreSQL
 readiness, real SQL queries through both PgBouncer instances, node roles, TLS policy and
-certificate authentication, diagnostic extensions and
-preloads, writable log storage, free space, physical streaming/synchronous state and lag, and
-logical workers/table synchronization. Its
-standalone exit codes are `0` for healthy, `1` for degraded, and `2` for unavailable.
+certificate authentication, diagnostic extensions and preloads, writable log storage,
+free space, physical streaming/synchronous state and lag, and
+the source and active values of managed parameters in PostgreSQL's native units.
+A logical subscriber must have an enabled subscription in the configured database, the
+expected publisher, all published operations, an active `pgoutput` slot, a live
+apply worker and no pending tables. Startup, parameter changes, node recovery and `wait` use
+the same final health checks. Standalone exit codes are `0` for healthy, `1` for degraded,
+and `2` for unavailable.
 Machine mode maps degraded results to exit code `5`; see the
 [machine exit-code reference](docs/pg_play-integration.md#exit-codes). Thresholds are
 configurable with `--max-physical-lag-bytes`, `--max-physical-lag-seconds`,
@@ -589,30 +611,42 @@ logical workers, and logical table states. Both watch commands support `--interv
 and `--json-lines`, making them suitable for terminal use and lightweight automation.
 
 To change CPU, RAM, ports, shared memory, image, or restart-only PostgreSQL parameters, edit the
-YAML and run `apply --restart`. The command removes and recreates every configured container in
+YAML and run `apply --restart`. Before stopping the stand, pg-stand checks the managed file
+with the selected image's `postgres -C` in a temporary container without network access or
+project mounts. This catches parse and range errors. Extension startup, resource allocation
+and replication still require live checks. The command replaces all configured containers in
 safe topology order without clearing the bind-mounted data, then waits for physical and logical
 replication readiness. It also refreshes immutable creation labels.
 
-For changes limited to reloadable `spec.postgres.parameters`, use `apply --reload`. The command
-writes the same managed `pg_stand_parameters.conf` fragment to every node and calls
-`pg_reload_conf()` everywhere. It rejects `postmaster` parameters and any container/resource
-drift with an explicit request to use `--restart`. An applied-state record under the stand
-storage root prevents a plain `up` from silently ignoring edited YAML.
+For changes limited to reloadable `spec.postgres.parameters`, use `apply --reload`.
+pg-stand stages each managed configuration file and checks `pg_file_settings` on all nodes
+before requesting reloads. It checks the reload response, configuration load time, source
+file, pending restarts and stand health before atomically recording the new state. On failure
+it attempts to restore the previous parameters on each affected node. Inspect any rollback
+errors before retrying. Container changes and postmaster parameters require `--restart`.
 
-`plan` compares the desired YAML with that record and classifies the next action as `none`,
-`up`, `reload`, `restart`, or `blocked`. It also reports changed paths and PostgreSQL parameter
-contexts. `apply --dry-run` performs the same read-only analysis, optionally validating an
-explicit `--reload` or `--restart` choice. Neither command creates images, containers, files,
-or PostgreSQL settings.
+`plan` compares the desired YAML with the applied state and reports changed paths and
+PostgreSQL parameter contexts. It returns `none` only for a matching, healthy active stand.
+A stopped or absent stand with matching settings needs `up`. Other actions are `reload`,
+`restart` and `blocked`. Changes to managed replication role, publication, subscription or
+slot names require an explicit migration. A plain restart cannot perform that migration.
+
+`apply --dry-run` performs the same read-only analysis and can check a requested mode.
+Both the CLI and the Python API recompute the plan under the project lock. A blocked plan,
+an incompatible mode or a stale supplied `--plan-hash` stops execution before teardown.
+Use `apply --dry-run --restart` to review an intentional restart for a reloadable change.
 
 `node inspect` reports mounts, limits, usage, PostgreSQL start time, role, version, and installed
 extensions for one node. `node restart` restores the expected physical/logical readiness after
 the selected container restarts. `standby reinit --force` temporarily removes synchronous
 requirements when needed, destroys only standby storage, takes a new `pg_basebackup`, and
-restores the configured replication mode.
+restores the configured replication mode. If recovery fails, check the reported synchronous
+mode immediately. Commits can wait until the standby reconnects.
 
 `doctor` is a read-only preflight for Docker capacity, the configured image, host ports, storage
 boundary and permissions, disk space, credential generators, and generated credential state.
+Missing credentials on an applied stand require recovery. Only a new stand can rely on
+first-start credential generation.
 `capabilities` explains
 which version-dependent statistics and replication features are available. `image list` sees
 only images with pg-stand ownership labels and `pg-stand/postgres:*-pg-stand-managed` tags;
@@ -621,7 +655,7 @@ only images with pg-stand ownership labels and `pg-stand/postgres:*-pg-stand-man
 `cleanup status` combines PGDATA/WAL/log byte and file counts, generated credential sizes,
 Docker container writable-layer sizes, and managed image sizes. `cleanup run` requires `--force`
 plus an explicit selection of
-`--containers`, `--storage`, `--images`, or `--cache`. In version 0.3, `--all` selects only
+`--containers`, `--storage`, `--images`, or `--cache`. The `--all` option selects only
 the selected project's containers, storage, and generated credentials. Shared images and cache
 require explicit `--images` and `--cache` flags, even with `--all`. Image removal requires both
 ownership labels and the managed tag suffix, skips images referenced by any container
@@ -630,7 +664,10 @@ is intentionally limited to dangling images with pg-stand labels. Docker BuildKi
 daemon-global and cannot safely be attributed to this application, so pg-stand never performs a
 global builder-cache prune. Removing a managed image also asks Docker to reclaim its
 now-unreferenced private layers. `cleanup run --all --force` also removes the shared generated
-credentials after all managed stand nodes have stopped; the next `up` creates a new identity.
+credentials. It searches the project tree for storage ownership and applied-state files,
+including stopped profiles in custom directories. Retained databases or an inaccessible
+subtree block credential removal. Use `cleanup run --containers --storage --force` to
+keep the credentials. The next fresh `up` after credential removal creates a new identity.
 
 ## Observation, logs, and connections
 
@@ -714,9 +751,12 @@ pgbench -c 2 -j 1 -T 30 -P 5 \
   sslkey=$PWD/.pg_stand/credentials/tls/postgres.key"
 ```
 
-The default one-node `logs` form preserves raw CSV output and supports `--follow`. Structured
-mode can merge every node by timestamp and filter records by time, minimum severity, exact
-backend type, or a case-insensitive message/query substring:
+The default single-node `logs` command streams CSV. With `--follow` it polls the current
+file every second and drains the previous file on rotation. Use structured queries for
+retained history. They scan CSV incrementally, including multiline and large fields. They retain the latest
+`--tail` matching records across nodes. Filters cover time, minimum severity, backend
+type and a case-insensitive message or query substring. Managed passwords are masked
+in both forms. Examples follow.
 
 ```bash
 pg-stand -c configs/single.yaml logs primary --tail 100
@@ -800,14 +840,12 @@ docker exec -it pg-stand-single-primary-pg-stand-managed \
 docker exec pg-stand-single-primary-pg-stand-managed \
   psql -U postgres -d app_01 -c 'select version(), pg_is_in_recovery();'
 
-docker exec \
-  -e PGPASSWORD="$(jq -r '.superuser.password' .pg_stand/credentials/database/passwords.json)" \
-  pg-stand-single-primary-pg-stand-managed \
+PGPASSWORD="$(jq -r '.superuser.password' .pg_stand/credentials/database/passwords.json)" \
+  docker exec -e PGPASSWORD pg-stand-single-primary-pg-stand-managed \
   psql -h 127.0.0.1 -p 6432 -U postgres -d app_01 -c 'select current_user;'
 
-docker exec \
-  -e PGPASSWORD="$(jq -r '.superuser.password' .pg_stand/credentials/database/passwords.json)" \
-  pg-stand-single-primary-pg-stand-managed \
+PGPASSWORD="$(jq -r '.superuser.password' .pg_stand/credentials/database/passwords.json)" \
+  docker exec -e PGPASSWORD pg-stand-single-primary-pg-stand-managed \
   psql -h 127.0.0.1 -p 6433 -U postgres -d app_01 -c 'select current_user;'
 ```
 
@@ -884,9 +922,16 @@ pg-stand -c configs/primary-standby-sync-logical.yaml logical sync
 ```
 
 The incremental command discovers tables missing from the subscriber, transfers their DDL,
-and runs `ALTER SUBSCRIPTION ... REFRESH PUBLICATION WITH (copy_data = true)`. The `--full`
-variant drops the subscription and slot, clears only the logical node's storage, and fully
-reseeds it. The primary and synchronous physical standby remain online.
+updates connection settings, enables the subscription and refreshes the publication using
+the configured `copy_data` policy. A mismatch in slot or publication stops the operation.
+The publication must include INSERT, UPDATE, DELETE and, since PostgreSQL 11, TRUNCATE.
+Restoring publication flags cannot replay previously omitted operations. Reconcile the
+data or arrange a full copy. Before removing anything, `logical sync --full` checks the
+subscription name, publisher connection, publication, slot type, plugin and database.
+It refuses to proceed if these checks fail. On success it drops the managed subscription and its slot, clears the subscriber's
+storage, recreates all ten application databases and roles, and reseeds the subscribed
+database. This discards local changes on the subscriber, including changes in other
+databases. The primary and synchronous physical standby remain online.
 
 ## Test accounts, generated credentials, and SSH
 
@@ -902,11 +947,17 @@ app_10 -> user_app_10
 
 The ten owner passwords, the `postgres` password, and the `replicator` password are generated
 once with a cryptographic random generator. All 12 values are distinct. Their persistent
-host-side source is `.pg_stand/credentials/database/passwords.json`, mode `0600`. Runtime use
-also exposes credentials to trusted processes: the superuser password is passed in the
-container's `POSTGRES_PASSWORD` environment, and non-TLS replication connection settings
-contain the replication password. Docker inspection and database administration access can
-therefore expose credentials. PostgreSQL and PgBouncer also retain authentication verifiers.
+host-side source is `.pg_stand/credentials/database/passwords.json`, mode `0600`. New containers use a
+throwaway initdb password. pg-stand sets managed passwords through the local socket.
+Non-TLS replication uses private passfiles, so connection strings contain paths. Existing
+containers from earlier releases retain their original environment until recreated.
+Credential SQL runs in sessions with statement statistics, activity tracking and
+statement logging (including supported sampling options) disabled. This change does
+not erase earlier statistics, monitoring exports or logs. Review access and rotate
+credentials that may have been exposed. Docker administrators and database superusers
+can still access sensitive data. Protect
+the project directory, backups and logs. CLI redaction covers managed passwords and common
+connection strings. Arbitrary SQL and log content can still contain secrets.
 The JSON file records account names so
 that a later profile cannot accidentally reuse it with different superuser or replication role
 names. It is reused across stand recreations and removed only by
@@ -928,8 +979,10 @@ the single-node profile with:
 ssh -i .pg_stand/credentials/ssh/pg_stand_test -p 56432 root@127.0.0.1
 ```
 
-All generated credentials are local and ignored by Git. Never reuse them outside an isolated
-test stand. Custom YAML files can still use `${NAME}` and `${NAME:-default}` interpolation for
+Keep `.pg_stand/` out of version control. It contains credentials and may briefly hold
+a mode-0600 replication passfile during bootstrap. The next password-based bootstrap
+removes interrupted passfiles for the same project. Never reuse credentials outside an
+isolated test stand. Custom YAML files can still use `${NAME}` and `${NAME:-default}` interpolation for
 non-secret configuration. Password fields are rejected by the strict YAML parser, so `show`
 cannot expose database secrets.
 
@@ -969,10 +1022,11 @@ orchestrators can use the separate [versioned machine contract](docs/pg_play-int
 ```
 
 The multistand test creates temporary projects, unique resource names, and selected free
-host ports, then removes its own test resources:
+host ports, then removes its own test resources. Set `PG_STAND_POSTGRES_VERSION` to
+choose the PostgreSQL major for both servers.
 
 ```bash
-.venv/bin/python tests/integration_multistand.py
+PG_STAND_POSTGRES_VERSION=19 .venv/bin/python tests/integration_multistand.py
 ```
 
 The TLS script uses fixed names and ports from `single.yaml` and
@@ -985,7 +1039,7 @@ free, and run it from a fresh temporary project. From the source checkout root:
 (
   set -eu
   pg_stand_checkout=$PWD
-  pg_stand_test_major=18
+  pg_stand_test_major=19
   pg_stand_test_project=$(mktemp -d "${TMPDIR:-/tmp}/pg-stand-tls.XXXXXX")
   printf 'TLS test project: %s\n' "$pg_stand_test_project"
   mkdir -p "$pg_stand_test_project/src/pg_stand"
@@ -995,7 +1049,7 @@ free, and run it from a fresh temporary project. From the source checkout root:
     PG_STAND_BIN="$pg_stand_checkout/.venv/bin/pg-stand" \
     sh "$pg_stand_checkout/tests/integration_tls.sh"
   "$pg_stand_checkout/.venv/bin/pg-stand" --pg-version "$pg_stand_test_major" \
-    --tls -c src/pg_stand/configs/primary-standby-sync-logical.yaml \
+    --no-tls -c src/pg_stand/configs/primary-standby-sync-logical.yaml \
     cleanup run --all --force
 )
 ```
@@ -1011,8 +1065,15 @@ The TLS integration test performs real certificate-only single-node and
 synchronous-physical-plus-logical deployments, negative authentication checks, a short
 certificate-authenticated pgbench run, successful SQL plus plaintext-rejection checks on both
 PgBouncer pool modes, replication of a newly added `app_01` table, and a
-negative check that an `app_02` table reaches only the physical standby. The GitHub Actions
-workflow runs it after the Python unit-test matrix.
+negative check that an `app_02` table reaches only the physical standby. It also checks
+disabled subscription detection, incremental and full subscriber recovery, a switch to
+password authentication, Docker environment and subscription metadata, and standby rebuild.
+The multistand scenario checks failed reload rollback, reviewed plan hashes, logs, storage
+measurements and isolation throughout the lifecycle.
+
+On branch pushes and pull requests, GitHub Actions runs the TLS test on PostgreSQL 18 and 19
+and the multistand test on 15, 18, and 19. Both tests query `server_version_num` on
+each node to verify the requested major.
 
 Runtime code is split by responsibility: `runtime_state` owns applied state and bind-mounted
 storage, `runtime_docker` owns images/cleanup/preflight, `runtime_replication` owns physical and
@@ -1032,7 +1093,7 @@ python -m build
 python -m twine check dist/*
 ```
 
-A tag matching the package version, for example `v0.3.0`, runs unit and Docker integration
+A tag matching the package version, for example `v0.4.0`, runs unit and Docker integration
 tests, builds the wheel and source distribution, smoke-tests the installed wheel, and publishes
 through PyPI Trusted Publishing. The GitHub `pypi` environment and a PyPI trusted publisher for
 `O2eg/pg_stand` and `.github/workflows/publish.yml` must be configured before the first release.

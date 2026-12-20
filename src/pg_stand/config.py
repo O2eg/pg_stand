@@ -270,6 +270,8 @@ def _interpolate_document(value: Any, environment: dict[str, str]) -> Any:
 def _mapping(value: Any, label: str, allowed: set[str]) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ConfigError(f"{label} must be a mapping")
+    if any(not isinstance(key, str) for key in value):
+        raise ConfigError(f"{label} keys must be strings")
     unknown = sorted(set(value) - allowed)
     if unknown:
         raise ConfigError(f"unknown {label} key(s): {', '.join(unknown)}")
@@ -515,14 +517,16 @@ def load_config(
     source = Path(path).expanduser().resolve()
     if not source.is_file():
         raise ConfigError(f"configuration file does not exist: {source}")
-    raw_text = source.read_text(encoding="utf-8")
     try:
-        document = yaml.safe_load(raw_text)
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"cannot parse YAML configuration: {exc}") from exc
-    document = _interpolate_document(
-        document, dict(os.environ if environment is None else environment)
-    )
+        document = yaml.safe_load(source.read_text(encoding="utf-8"))
+        document = _interpolate_document(
+            document, dict(os.environ if environment is None else environment)
+        )
+    except (yaml.YAMLError, UnicodeError, RecursionError, ValueError) as exc:
+        # PyYAML includes excerpts of the input in both marks and exceptions.
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ConfigError(f"cannot parse YAML configuration{where}") from None
     root = _mapping(document, "document", {"api_version", "kind", "metadata", "spec"})
     api_version = _text(_required(root, "api_version", "document"), "api_version")
     kind = _text(_required(root, "kind", "document"), "kind")

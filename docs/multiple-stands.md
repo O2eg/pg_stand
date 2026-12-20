@@ -1,6 +1,6 @@
 # Multiple stands and migration endpoints
 
-Version 0.3 supports multiple project directories on one Docker daemon. Each
+Since version 0.3, pg-stand supports multiple project directories on one Docker daemon. Each
 project owns its credentials, storage, containers, network and active lease.
 Names and published ports remain explicit; pg-stand does not allocate ports or
 schedule host resources automatically. Keep one active profile per directory.
@@ -126,9 +126,11 @@ preflight requirements; separate stands do not automatically reconcile roles.
 Review migration preflight before starting a controller.
 
 This enables keeping a pg_maker baseline and candidate online, or separating the
-two sides of a migration. It does not add cross-major migration support to
-pg-logical-repl, whose current preflight requires matching PostgreSQL majors
-15 through 18. Use separate project, workload and artifact directories for
+two sides of a migration. pg-logical-repl 0.4.1 supports PostgreSQL 15 through
+19 for same-major replication and upgrades to a newer subscriber within this
+range. Cross-major replication requires `ddl.mode: frozen` and the target-major
+tools. Check the installed controller's `--capabilities` and run its preflight
+before migrating. Use separate project, workload and artifact directories for
 independent experiments. Avoid concurrent benchmarks on shared hardware when
 comparing performance; container limits do not isolate host I/O or page cache.
 

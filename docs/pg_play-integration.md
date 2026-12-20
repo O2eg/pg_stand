@@ -26,7 +26,7 @@ leases returns the following envelope and exits with code 0:
 {
   "contract_version": "pg_play/component/v1",
   "component": "pg_stand",
-  "component_version": "0.3.0",
+  "component_version": "0.4.0",
   "command": "list",
   "request_id": "discovery-001",
   "status": "succeeded",
@@ -50,7 +50,7 @@ with code 4, before loading configuration or connecting to Docker:
 {
   "contract_version": "pg_play/component/v1",
   "component": "pg_stand",
-  "component_version": "0.3.0",
+  "component_version": "0.4.0",
   "command": "psql",
   "request_id": "unsupported-001",
   "status": "failed",
@@ -59,18 +59,19 @@ with code 4, before loading configuration or connecting to Docker:
   "warnings": [],
   "error": {
     "code": "unsupported",
-    "message": "interactive or unbounded streaming command is not available in machine mode"
+    "message": "streaming or interactive command unavailable in machine mode"
   }
 }
 ```
 
-The CLI buffers command output and emits one JSON envelope after completion. Consumers
-must impose a process timeout, inspect the exit code and `status`, and then interpret
-`result` and `error`. A failed health check or blocked plan can have `error: null`, with
-the explanation in `result`. Argument-parser errors occur before the machine wrapper:
-they exit with code 2 and print usage to stderr without an envelope. Forced termination
-or an unexpected process failure can also leave no envelope; handle that as a transport
-failure rather than assuming an empty result means success.
+The CLI serializes one structured command result into one JSON envelope. The `sql` result
+keeps text in `stdout`, even for numbers or JSON literals. Finite event queries return an
+array. Consumers should impose a process timeout and inspect both the exit code and
+`status`. A failed health check or blocked plan can have `error: null`, with details in
+`result`. Argument errors return a validation envelope when `--machine` is present.
+Invalid UTF-8, malformed YAML, non-string mapping keys and invalid or out-of-range time
+filters return `validation_error` (exit 2). YAML syntax diagnostics omit source excerpts.
+A forced termination may produce no envelope. Treat that as a transport failure.
 
 ## Exit codes
 
@@ -79,11 +80,11 @@ Capabilities advertise these names. Current behavior has the following qualifica
 | Code | Contract name | Current behavior |
 |---|---|---|
 | 0 | `success` | Command completed successfully; inspect the result, including the action proposed by `plan` |
-| 2 | `validation_error` | Argument-parser errors; also retained for unavailable health results and some failed `apply --dry-run` results |
-| 3 | `precondition_failed` | A blocked `plan` or a `PreconditionError`, including a stale supplied plan hash or a held project operation lock |
+| 2 | `validation_error` | Argument and configuration validation errors, also used for unavailable health results |
+| 3 | `precondition_failed` | A blocked plan, a blocked dry run or a `PreconditionError`, including a stale supplied plan hash or a held project operation lock |
 | 4 | `unsupported` | A command explicitly rejected by the machine wrapper |
-| 5 | `partial` | Standalone exit code 1 is mapped to this code, including degraded health or `active` finding no lease |
-| 6 | `execution_error` | Handled configuration, runtime, and Docker errors; configuration validation errors currently use this code too |
+| 5 | `partial` | Standalone exit code 1 is mapped to this code, including degraded health, an incompatible dry-run mode or `active` finding no lease |
+| 6 | `execution_error` | Handled runtime, I/O and Docker errors |
 | 7 | `cancelled` | A caught keyboard interrupt |
 | 8 | `ownership_error` | Advertised category; ownership failures currently use the general error handling rather than a dedicated code 8 |
 
@@ -127,34 +128,35 @@ pg-stand --machine --request-id stand-005 \
   apply --restart --plan-hash "$pg_stand_plan_hash" < candidate-parameters.json
 ```
 
-Use `--reload` when that is the reviewed action. Passing the reviewed hash is an
-orchestrator requirement, not a CLI-enforced requirement: the option is currently
-optional, even with `--machine`. If provided, the CLI recomputes the current plan and
-rejects a mismatch before calling apply. Without it, there is no stale-plan comparison.
-Keep the same project, configuration, version/TLS overrides, and candidate mapping.
-Only `apply` accepts `--plan-hash`; do not assume it protects `up`, `stop`, or `down`.
+Use `--reload` when that is the reviewed action. The manager recomputes the plan under
+the project operation lock and refuses blocked or incompatible plans even without a hash.
+Orchestrators should always pass the reviewed hash. The CLI keeps it optional. A supplied
+hash must match the current project, desired settings, applied state and reviewed action.
+To choose a restart for a reloadable change, review `apply --dry-run --restart` and use
+that result's hash. Only `apply` accepts `--plan-hash`. A stopped stand with matching
+settings requires `up`. The `none` action requires an active, healthy stand. The optional
+`resource_drift` list names discrepancies observed in Docker. A storage path mismatch
+blocks reuse. Recompute the plan after recovering a failed state write.
+
+For custom pg_maker images, regenerate the runtime plan and rebuild with a pg_play
+bootstrap supporting `POSTGRES_PASSWORD_FILE`. The bootstrap must read this file before
+`initdb` on fresh storage. The database password is subsequently set over a local socket.
 
 ## Streaming and secret handling
 
-The machine wrapper explicitly rejects `psql`, `ssh`, top-level `watch`, followed
-log/event streams, and `dsn --show-password`. There is a current gap: nested
-`replication watch` is accepted, and its default `--count 0` never completes. Its output
-is buffered in memory instead of delivered as samples. Do not invoke it through machine
-mode. Use bounded `replication status` calls, or an advertised observation command, and
-apply an orchestrator timeout. For terminal streaming use the standalone CLI.
+Machine mode rejects `psql`, `ssh`, `watch`, `replication watch`, followed log and event
+streams, and `dsn --show-password` before accessing the target. For repeated sampling,
+use bounded `replication status` calls with an orchestrator timeout.
 
-The `dsn` command masks its password unless explicitly requested, and configuration
-password fields are rejected by the parser. There is no universal redaction pass over
-machine envelopes. SQL results, log contents, free-form configuration values, and error
-text can contain sensitive data. The advertised
-`secret_policy.machine_output_redacts_secrets` flag overstates this protection in the
-current implementation; consumers must not treat it as a guarantee for arbitrary output.
-Control which commands and inputs are allowed, and protect or redact captured artifacts
-before sharing them. Ownership checks and the normal standalone safety rules still apply.
+The CLI masks known managed passwords and common password assignments and connection
+strings in command results and diagnostics. The capability `managed_passwords_redacted`
+describes this scope. `machine_output_redacts_secrets` is false because arbitrary SQL,
+logs and free-form values may contain other secrets. Use opaque request identifiers,
+restrict input and protect captured artifacts.
 
 ## Independent stand projects
 
-Version 0.3 advertises `stand_isolation` in capabilities. `--project DIR` selects
+Since version 0.3, pg-stand advertises `stand_isolation` in capabilities. `--project DIR` selects
 the same project boundary as running the component with that working directory,
 so existing pg_play manifests need no command-line migration. Each directory has
 one active lease; independent directories may remain active simultaneously.

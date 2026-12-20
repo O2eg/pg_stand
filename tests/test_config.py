@@ -105,16 +105,19 @@ def test_rejects_null_string_fields_instead_of_coercing_them(tmp_path: Path) -> 
         load_config(path, environment={})
 
 
-def test_repository_config_contains_no_passwords_and_version_override_is_resolved() -> None:
+@pytest.mark.parametrize("version", [18, 19])
+def test_repository_config_contains_no_passwords_and_version_override_is_resolved(
+    version: int,
+) -> None:
     config = load_config(
         ASSET_ROOT / "configs" / "primary-standby-sync.yaml",
         environment={},
-        postgres_version=18,
+        postgres_version=version,
     )
 
-    assert config.postgres.version == 18
-    assert config.postgres.image_name == "pg-stand/postgres:18-pg-stand-managed"
-    assert config.postgres.base_image_name == "postgres:18"
+    assert config.postgres.version == version
+    assert config.postgres.image_name == f"pg-stand/postgres:{version}-pg-stand-managed"
+    assert config.postgres.base_image_name == f"postgres:{version}"
     assert config.postgres.database == "app_01"
     assert config.topology.replication is not None
     public = config.public_document()

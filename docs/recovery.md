@@ -54,6 +54,41 @@ configured node before choosing another mutation. A reviewed `recreate` without
 `--clear-data` rebuilds containers around the existing storage when container recreation
 is needed. It does not repair corrupt or incompatible PostgreSQL data.
 
+## Failed configuration or replication changes
+
+A failed reload keeps the previous applied-state record. pg-stand attempts to restore
+the previous files and signal each affected server. If rollback reports a failed node,
+inspect its `pg_file_settings` and `pg_settings.pending_restart` before retrying. A
+restart first checks the managed file with the selected PostgreSQL binary. A failure at
+that stage leaves the running nodes untouched. If startup fails after teardown,
+pg-stand attempts to restore the previous parameter files when the prior state is
+available and data was retained. Some nodes may still be stopped or running new settings.
+
+Restore the last working YAML and inspect `plan`, `status` and `health`. For an `up` action
+with a stopped or restarting container, run `up` with that profile. It rewrites the
+managed include on initialized storage before starting PostgreSQL, even when SQL is
+unavailable. If the server keeps restarting, run `stop` followed by `up` with the same
+profile. Preserve the data and inspect the startup log if that fails.
+
+If publication of the applied-state file failed, the running Docker resources may
+differ from the saved configuration. Review `resource_drift` and use `apply --restart`
+to restore the intended limits, ports or image. A conflicting storage mount or lease
+requires the original storage path. Locate the original project and inspect mounts
+before running any cleanup. Changing the YAML path does not move PGDATA.
+
+After an interrupted `standby reinit`, check `SHOW synchronous_standby_names` on
+the primary. A failed rebuild attempts to restore the configured synchronous mode.
+Commits may wait for the missing standby. Reconnect it with the original profile and
+`up`, then confirm streaming and synchronous state with `replication status`.
+For a disabled managed subscription, try `logical sync` first. The `--full` option
+discards all local databases on the logical node. A changed slot, publication,
+subscription or replication role name requires a separate migration. A renamed or
+missing subscription, a different publisher or a conflicting slot blocks a full copy.
+Compare `replication status`, `pg_publication`, `pg_subscription` and
+`pg_replication_slots` on their respective nodes. Verify ownership before correcting
+any mismatch. Do not drop a slot based solely on its name. If the publication omitted
+operations, verify the rows independently after restoring the publication flags.
+
 ## Locks, leases, and conflicts
 
 The project operation lock and the Docker active lease have different lifetimes:
@@ -89,7 +124,8 @@ pg-stand only attaches to it.
 
 ## Missing credentials or a moved project
 
-A partially present database, SSH, or TLS credential set is rejected. Stop the affected nodes
+An existing applied stand requires all three credential sets, even if the entire
+credentials directory was lost. Stop the affected nodes
 with the original profile before replacing credentials or restoring database files. Restore
 the complete matching credential set from a trusted backup, preserving file ownership and modes. Do not
 delete the remaining credentials to force regeneration against existing data: this can
@@ -116,6 +152,14 @@ for the consistency requirements.
 
 ## Preserve data or deliberately discard it
 
+The `.pg-stand-owner.json` marker ties storage to the project instance, profile name
+and relative storage path. Keep it with the applied-state record. Older installations
+can establish ownership through a matching version 2 `.pg-stand-applied.json`. If
+neither record proves ownership, pg-stand refuses to adopt or clear nonempty storage.
+Restore the original project and metadata from a matching backup. Do not fabricate
+a marker. Inspect any unexpected root entries or symbolic links before retrying.
+Cleaning nonempty nodes requires the configured image to be available locally.
+
 | Operation | What it retains or removes |
 |---|---|
 | `stop` | Stops configured nodes and releases the lease; retains containers, mounted storage, and credentials |
@@ -126,8 +170,10 @@ for the consistency requirements.
 | `cleanup run --all --force` | Removes the selected profile's containers/storage and the project's shared credentials; does not select images/cache or caller-owned external networks |
 
 All profiles in one project share credentials, including profiles whose databases are
-currently stopped. Before `cleanup --all`, decide whether any of those databases must
-remain usable with the existing credentials. Use `down` without data-clearing options
+currently stopped. `cleanup run --all` checks the project tree, including custom
+storage roots, for other retained databases. An incomplete scan blocks removal of
+shared credentials. Use `cleanup run --containers --storage --force` to keep them.
+Use `down` without data-clearing options
 when the intent is to stop and investigate. After an intentional destructive cleanup,
 inspect `list` and `status` before deleting leftover host directories.
 

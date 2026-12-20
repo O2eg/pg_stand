@@ -23,6 +23,7 @@ from pg_stand.runtime_common import (
     PGBOUNCER_VERSION,
     PGLOG,
     PROJECT_LABEL,
+    STORAGE_ROOT_LABEL,
     TLS_CA_FILE,
     TLS_POSTGRES_CERT_FILE,
     TLS_POSTGRES_KEY_FILE,
@@ -298,6 +299,9 @@ class ObservationMixin:
                     node,
                     include_usage=False,
                 )
+                entry["resource_drift"] = self._container_drift(container, node_name, node)
+                if entry["resource_drift"]:
+                    result["configuration"]["drift"] = True
                 if container.status == "running":
                     recovery = self._psql(
                         container,
@@ -356,6 +360,15 @@ class ObservationMixin:
                 "summary": f"container state is {container.status}",
             }
         )
+        drift = self._container_drift(container, node_name, node)
+        if drift:
+            checks.append(
+                {
+                    "id": f"node.{node_name}.resources",
+                    "status": "degraded",
+                    "summary": "Docker configuration differs: " + ", ".join(drift),
+                }
+            )
         if container.status != "running":
             return checks
         attached = (container.attrs.get("NetworkSettings") or {}).get("Networks") or {}
@@ -388,6 +401,16 @@ class ObservationMixin:
         if ready.exit_code != 0:
             return checks
         try:
+            issues = self._parameter_issues(container)
+            checks.append(
+                {
+                    "id": f"node.{node_name}.parameters",
+                    "status": "degraded" if issues else "healthy",
+                    "summary": ("unapplied parameters: " + ", ".join(issues))
+                    if issues
+                    else "managed parameters are active",
+                }
+            )
             decoding = self.config.postgres.logical_decoding
             if decoding is not None and node_name == "primary":
                 expected = {
@@ -522,6 +545,7 @@ class ObservationMixin:
         max_physical_lag_seconds: float = 30.0,
         max_logical_lag_seconds: float = 30.0,
         min_free_bytes: int = 268_435_456,
+        _candidate: bool = False,
     ) -> dict[str, Any]:
         self._ping()
         checks: list[dict[str, Any]] = []
@@ -531,6 +555,7 @@ class ObservationMixin:
         lock_owned = (
             lock_project == self.config.metadata.name
             and lock_labels.get(INSTANCE_LABEL) == self.config.instance_id
+            and lock_labels.get(STORAGE_ROOT_LABEL) in (None, str(self._storage_root()))
         )
         checks.append(
             {
@@ -545,17 +570,20 @@ class ObservationMixin:
         )
         state = self._read_applied_state()
         drift = state is not None and state.get("config_hash") != self.config.config_hash
-        checks.append(
-            {
-                "id": "stand.configuration",
-                "status": "degraded" if drift or state is None else "healthy",
-                "summary": "configuration drift detected"
-                if drift
-                else (
-                    "no applied configuration state" if state is None else "configuration matches"
-                ),
-            }
-        )
+        if not _candidate:
+            checks.append(
+                {
+                    "id": "stand.configuration",
+                    "status": "degraded" if drift or state is None else "healthy",
+                    "summary": "configuration drift detected"
+                    if drift
+                    else (
+                        "no applied configuration state"
+                        if state is None
+                        else "configuration matches"
+                    ),
+                }
+            )
         for node_name, node in self._configured_nodes():
             checks.extend(
                 self._node_health_checks(
@@ -617,13 +645,21 @@ class ObservationMixin:
                         default=0,
                     )
                     logical_okay = (
-                        bool(workers) and pending == 0 and max_age <= max_logical_lag_seconds
+                        self._logical_ready(logical)
+                        and replication.get("publication_ready")
+                        and any(w.get("pid") for w in workers)
+                        and max_age <= max_logical_lag_seconds
+                        and any(
+                            self._managed_slot_matches(slot) and slot["active"]
+                            for slot in replication["slots"]
+                        )
                     )
                     checks.append(
                         {
                             "id": "replication.logical",
                             "status": "healthy" if logical_okay else "degraded",
                             "summary": (
+                                f"publication_ready={replication.get('publication_ready')} "
                                 f"workers={len(workers)} pending_tables={pending} "
                                 f"message_age_seconds={max_age}"
                             ),
@@ -646,6 +682,14 @@ class ObservationMixin:
             "checked_at": datetime.now(timezone.utc).isoformat(),
             "checks": checks,
         }
+
+    def _require_ready(self, *, candidate: bool = False) -> None:
+        result = self.health(_candidate=candidate)
+        errors = [
+            c["id"] + ": " + c["summary"] for c in result["checks"] if c["status"] != "healthy"
+        ]
+        if errors:
+            raise DockerRuntimeError("stand is not ready: " + "; ".join(errors))
 
     def wait_until_healthy(
         self,
@@ -742,28 +786,35 @@ class ObservationMixin:
             },
         )
         emitted = 0
-        for event in events:
-            actor = event.get("Actor") or {}
-            attributes = actor.get("Attributes") or {}
-            if attributes.get(MANAGED_LABEL) != "true":
-                continue
-            if attributes.get(INSTANCE_LABEL) != self.config.instance_id:
-                continue
-            name = attributes.get("name") or attributes.get("container") or ""
-            if name and not name.endswith(MANAGED_RESOURCE_SUFFIX):
-                continue
-            yield {
-                "time": datetime.fromtimestamp(int(event.get("time", 0)), timezone.utc).isoformat(),
-                "type": event.get("Type"),
-                "action": event.get("Action") or event.get("status"),
-                "id": event.get("id") or actor.get("ID"),
-                "project": attributes.get(PROJECT_LABEL),
-                "node": attributes.get(NODE_LABEL),
-                "name": name or None,
-            }
-            emitted += 1
-            if count > 0 and emitted >= count:
-                break
+        try:
+            for event in events:
+                actor = event.get("Actor") or {}
+                attributes = actor.get("Attributes") or {}
+                if attributes.get(MANAGED_LABEL) != "true":
+                    continue
+                if attributes.get(INSTANCE_LABEL) != self.config.instance_id:
+                    continue
+                name = attributes.get("name") or attributes.get("container") or ""
+                if name and not name.endswith(MANAGED_RESOURCE_SUFFIX):
+                    continue
+                yield {
+                    "time": datetime.fromtimestamp(
+                        int(event.get("time", 0)), timezone.utc
+                    ).isoformat(),
+                    "type": event.get("Type"),
+                    "action": event.get("Action") or event.get("status"),
+                    "id": event.get("id") or actor.get("ID"),
+                    "project": attributes.get(PROJECT_LABEL),
+                    "node": attributes.get(NODE_LABEL),
+                    "name": name or None,
+                }
+                emitted += 1
+                if count > 0 and emitted >= count:
+                    break
+        finally:
+            close = getattr(events, "close", None)
+            if close:
+                close()
 
     def overview(self) -> dict[str, Any]:
         result: dict[str, Any] = {

@@ -7,6 +7,13 @@ import math
 from pathlib import Path
 
 from pg_stand import __version__
+from pg_stand.errors import ConfigError
+
+
+class _MachineParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse embeds raw argument values in many diagnostics.
+        raise ConfigError(f"invalid arguments for {self.prog}, see {self.prog} --help")
 
 
 def _positive_float(value: str) -> float:
@@ -50,8 +57,9 @@ def _add_watch_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+def _parser(*, machine: bool = False) -> argparse.ArgumentParser:
+    parser_class = _MachineParser if machine else argparse.ArgumentParser
+    parser = parser_class(
         prog="pg-stand",
         description="Deploy and observe declarative PostgreSQL stands through the Docker SDK.",
     )

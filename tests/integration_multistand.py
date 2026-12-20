@@ -19,14 +19,16 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import docker
 import yaml
 
 from pg_stand.config import load_config
 from pg_stand.database_credentials import read_database_credentials
+from pg_stand.errors import DockerRuntimeError
 from pg_stand.runtime import StandManager
-from pg_stand.runtime_common import MANAGED_LABEL, discover_stands
+from pg_stand.runtime_common import MANAGED_LABEL, discover_stands, effective_postgres_parameters
 
 
 def cli(project, config, *arguments):
@@ -53,6 +55,18 @@ def cli(project, config, *arguments):
 
 def sql(manager, statement):
     return manager.sql("primary", statement, database="app_01").strip()
+
+
+def check_password_observation(manager, credentials):
+    # Query the unredacted server directly, returning no sensitive diagnostics.
+    secrets = [credentials.superuser_password, *(a.password for a in credentials.applications)]
+    statistics = sql(manager, "set role pg_read_all_stats; select query from pg_stat_statements")
+    assert statistics.strip()
+    primary = manager.client.containers.get(manager.config.primary.container_name)
+    logs = primary.exec_run(["sh", "-ec", "cat /pglog/postgresql-*.csv"])
+    assert logs.exit_code == 0 and logs.output
+    if any(secret in statistics or secret.encode() in logs.output for secret in secrets):
+        raise AssertionError("password exposed in server monitoring")
 
 
 def wait_rows(manager, count):
@@ -95,7 +109,13 @@ def main():
                 name = f"multi-{side}-{token}"
                 pg = {
                     "version": pg_major,
-                    "parameters": {"shared_buffers": "64MB", "max_connections": 100},
+                    "parameters": {
+                        "shared_buffers": "64MB",
+                        "max_connections": 100,
+                        "work_mem": "4MB",
+                        "log_transaction_sample_rate": 1,
+                        "log_min_duration_sample": 0,
+                    },
                 }
                 if side == "source":
                     pg["logical_decoding"] = {}
@@ -159,6 +179,8 @@ def main():
                 for manager in managers
             )
             assert source.health()["exit_code"] == target.health()["exit_code"] == 0
+            for manager in managers:
+                assert int(sql(manager, "show server_version_num")) // 10000 == pg_major
             assert sql(source, "show wal_level") == "logical"
             assert sql(source, "select count(*) from pg_publication") == "0"
             assert sql(source, "select count(*) from pg_replication_slots") == "0"
@@ -219,24 +241,105 @@ def main():
             assert StandManager(competitor).plan()["required_action"] == "blocked"
             assert not competitor.project_directory.exists()
 
+            moved = StandManager(
+                replace(
+                    source.config,
+                    storage=replace(source.config.storage, root_directory="other/path"),
+                )
+            )
+            assert moved.plan()["required_action"] == "blocked"
+            try:
+                moved.up()
+            except DockerRuntimeError:
+                pass
+            else:
+                raise AssertionError("running node reused for another storage root")
+            assert not moved.config.storage_root.exists()
+
+            before = sql(source, "show work_mem")
+            invalid = StandManager(
+                load_config(
+                    configs[0],
+                    project_directory=projects[0],
+                    postgres_parameters={"work_mem": "1kB"},
+                ),
+                output=lambda _: None,
+            )
+            rejected = invalid.plan()
+            assert rejected["required_action"] == "reload"
+            try:
+                invalid.apply(mode="reload", plan_hash=rejected["plan_hash"])
+            except DockerRuntimeError as exc:
+                assert "work_mem" in str(exc)
+            else:
+                raise AssertionError("invalid work_mem accepted")
+            assert source.plan()["required_action"] == "none"
+            assert sql(source, "show work_mem") == before
+            assert (
+                sql(source, "select count(*) from pg_file_settings where error is not null") == "0"
+            )
+            started = sql(source, "select pg_postmaster_start_time()")
+            try:
+                invalid.apply(
+                    mode="restart", plan_hash=invalid.plan(requested_mode="restart")["plan_hash"]
+                )
+            except DockerRuntimeError as exc:
+                assert "work_mem" in str(exc)
+            else:
+                raise AssertionError("invalid restart accepted")
+            assert sql(source, "select pg_postmaster_start_time()") == started
+            assert invalid.status()["configuration"]["drift"]
+            internal = StandManager(
+                load_config(
+                    configs[0],
+                    project_directory=projects[0],
+                    postgres_parameters={"server_version": "bogus"},
+                )
+            )
+            assert internal.plan()["required_action"] == "blocked"
+            print("Invalid reload rolled back, internal parameter blocked", flush=True)
             source.stop()
+            assert source.plan()["required_action"] == "up"
             assert target.health()["exit_code"] == 0
+            # A previous process may have left an unbootable include file.
+            invalid._sync_parameter_file("primary")
             source.up()
+            assert sql(source, "show work_mem") == before
+            check_password_observation(source, credentials)
             source = StandManager(
                 replace(
                     source.config,
                     postgres=replace(
                         source.config.postgres,
-                        parameters={**source.config.postgres.parameters, "work_mem": "8MB"},
+                        parameters={
+                            **source.config.postgres.parameters,
+                            "work_mem": "8MB",
+                            "application_name": "review-default",
+                        },
                     ),
                 ),
                 output=lambda _: None,
             )
-            source.apply(mode="reload")
+            reviewed = source.plan()
+            assert reviewed["required_action"] == "reload"
+            source.apply(mode="reload", plan_hash=reviewed["plan_hash"])
             assert sql(source, "show work_mem") == "8MB"
+            assert sql(source, "show application_name") == "review-default"
+            primary = client.containers.get(source.config.primary.container_name)
+            # Restore the file without SIGHUP, simulating an interrupted rollback.
+            changed = {**effective_postgres_parameters(source.config), "work_mem": "12MB"}
+            source._sync_parameter_file("primary", parameters=changed)
+            source._reload_node(primary, 10)
+            source._sync_parameter_file("primary")
+            assert sql(source, "show work_mem") == "12MB"
+            assert source.health()["status"] == "degraded"
+            assert source.plan()["required_action"] != "none"
+            source._reload_node(primary, 10)
+            previous_source = source
             source = StandManager(
                 replace(
                     source.config,
+                    primary=replace(source.config.primary, memory_limit="1g"),
                     postgres=replace(
                         source.config.postgres,
                         parameters={
@@ -247,13 +350,31 @@ def main():
                 ),
                 output=lambda _: None,
             )
-            source.apply(mode="restart")
+            reviewed = source.plan()
+            assert reviewed["required_action"] == "restart"
+            with patch.object(
+                source, "_record_applied_state", side_effect=OSError("test I/O failure")
+            ):
+                try:
+                    source.apply(mode="restart", plan_hash=reviewed["plan_hash"])
+                except OSError as exc:
+                    assert str(exc) == "test I/O failure"
+                else:
+                    raise AssertionError("failed state write was ignored")
+            assert previous_source.plan()["required_action"] == "restart"
+            assert previous_source.health()["status"] == "degraded"
+            assert previous_source.status()["configuration"]["drift"]
+            source.apply(mode="restart", plan_hash=source.plan()["plan_hash"])
             assert sql(source, "show max_connections") == "120"
             sql(source, "insert into public.multi_probe values(5)")
             wait_rows(target, 5)
             assert sql(target, "select pg_postmaster_start_time()") == target_start
             print("Stop, resume, reload and restart preserve the other stand", flush=True)
             sql(target, "drop subscription multi_subscription")
+            assert source.log_records("primary", tail=1)
+            assert source.storage_status()["nodes"]["primary"]["postgres_version"] == str(pg_major)
+            source.down()
+            assert source.plan()["required_action"] == "up"
             cli(projects[0], configs[0], "cleanup", "run", "--all", "--force")
             assert target.health()["exit_code"] == 0
             assert sql(target, "select pg_postmaster_start_time()") == target_start

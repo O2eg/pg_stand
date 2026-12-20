@@ -61,6 +61,8 @@ def credential_paths(project_directory: Path) -> CredentialPaths:
     root = (project / CREDENTIALS_ROOT).resolve()
     if root == project or project not in root.parents:
         raise DockerRuntimeError("credential root escaped the project directory")
+    if root != project / CREDENTIALS_ROOT:
+        raise DockerRuntimeError("credential directory must not be a symlink")
     ssh = root / SSH_DIRECTORY
     return CredentialPaths(
         root=root,
@@ -433,9 +435,36 @@ def credentials_status(project_directory: Path) -> dict[str, Any]:
     }
 
 
+def _credential_files(paths: CredentialPaths) -> dict[Path, tuple[str, ...]]:
+    return {
+        paths.database: DATABASE_REQUIRED_FILES,
+        paths.ssh: SSH_REQUIRED_FILES,
+        paths.tls: TLS_REQUIRED_FILES,
+    }
+
+
+def validate_cleanup_credentials(project_directory: Path) -> None:
+    paths = credential_paths(project_directory)
+    if not paths.root.exists():
+        return
+    allowed = _credential_files(paths)
+    for directory in paths.root.iterdir():
+        if directory not in allowed or directory.is_symlink() or not directory.is_dir():
+            raise DockerRuntimeError(f"unrecognized credential directory: {directory}")
+        for item in directory.iterdir():
+            if item.name not in allowed[directory] or item.is_symlink() or not item.is_file():
+                raise DockerRuntimeError(f"unrecognized credential entry: {item}")
+
+
 def clean_credentials(project_directory: Path) -> bool:
+    validate_cleanup_credentials(project_directory)
     paths = credential_paths(project_directory)
     if not paths.root.exists():
         return False
-    shutil.rmtree(paths.root)
+    for directory, files in _credential_files(paths).items():
+        if directory.is_dir() and not directory.is_symlink():
+            for filename in files:
+                (directory / filename).unlink(missing_ok=True)
+            directory.rmdir()
+    paths.root.rmdir()
     return True

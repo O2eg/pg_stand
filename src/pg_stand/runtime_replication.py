@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import time
+from contextlib import contextmanager
 from typing import Any
 
 from docker.errors import ContainerError, DockerException
 
+from pg_stand.credentials import credential_paths
 from pg_stand.errors import DockerRuntimeError
 from pg_stand.locking import serialized
+from pg_stand.redaction import Redactor
 from pg_stand.runtime_common import (
     MANAGED_RESOURCE_SUFFIX,
     PGLOG,
     PGWAL,
-    STORAGE_ROOT,
     TLS_CA_FILE,
     TLS_POSTGRES_CERT_FILE,
     TLS_POSTGRES_KEY_FILE,
@@ -27,13 +31,32 @@ from pg_stand.runtime_common import (
     _pgpass_escape,
     _sql_identifier,
     _sql_literal,
-    logical_postgres_command,
     postgres_data_paths,
     standby_bootstrap_script,
 )
 
 
 class ReplicationMixin:
+    @contextmanager
+    def _bootstrap_passfile(self, line: str):
+        if not line:
+            yield None
+            return
+        # The project lock serializes bootstrap and recovery. Keep even a
+        # crash-left passfile inside the ignored tree, outside credential sets.
+        directory = credential_paths(self.config.project_directory).root.parent
+        directory.mkdir(mode=0o700, exist_ok=True)
+        prefix = f".pg-stand-pass-{self.config.instance_id}-"
+        for stale in directory.glob(prefix + "*.tmp"):
+            if stale.is_file() and not stale.is_symlink() and stale.stat().st_uid == os.getuid():
+                stale.unlink()
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=directory, prefix=prefix, suffix=".tmp"
+        ) as secret:
+            secret.write(line + "\n")
+            secret.flush()
+            yield secret.name
+
     def _configure_replication_access(self, primary: Any) -> None:
         replication = self.config.topology.replication
         if replication is None:
@@ -118,8 +141,6 @@ $pg_stand$;
             "POSTGRES_MAJOR": str(self.config.postgres.version),
             "PRIMARY_HOST": self.config.primary.container_name,
             "REPLICATION_USER": replication.username,
-            "REPLICATION_PASSWORD": self._replication_password(),
-            "PGPASS_LINE": pgpass_line,
             "PRIMARY_CONNINFO": primary_conninfo,
             "PG_STAND_TLS_ENABLED": "1" if tls_enabled else "0",
             "TLS_SOURCE_MOUNT": TLS_SOURCE_MOUNT,
@@ -129,23 +150,27 @@ $pg_stand$;
         helper: Any | None = None
         exit_code = 1
         logs = ""
+        volumes = self._database_binds(standby_storage)
         try:
-            helper = self.client.containers.run(
-                self.config.postgres.image_name,
-                command=[standby_bootstrap_script()],
-                entrypoint=["/bin/sh", "-ceu"],
-                name=helper_name,
-                detach=True,
-                environment=environment,
-                volumes=self._database_binds(standby_storage),
-                network=network.name,
-                labels=self._labels(node="standby-bootstrap", resource_kind="helper"),
-            )
-            result = helper.wait(timeout=300)
-            exit_code = int(result.get("StatusCode", 1))
-            logs = helper.logs().decode("utf-8", errors="replace").strip()
+            with self._bootstrap_passfile(pgpass_line) as passfile:
+                if passfile:
+                    volumes[passfile] = {"bind": "/pg-stand-passfile", "mode": "ro"}
+                helper = self.client.containers.run(
+                    self.config.postgres.image_name,
+                    command=[standby_bootstrap_script()],
+                    entrypoint=["/bin/sh", "-ceu"],
+                    name=helper_name,
+                    detach=True,
+                    environment=environment,
+                    volumes=volumes,
+                    network=network.name,
+                    labels=self._labels(node="standby-bootstrap", resource_kind="helper"),
+                )
+                result = helper.wait(timeout=300)
+                exit_code = int(result.get("StatusCode", 1))
+                logs = helper.logs().decode("utf-8", errors="replace").strip()
         except (DockerException, ContainerError) as exc:
-            raise DockerRuntimeError(f"standby bootstrap failed: {exc}") from exc
+            raise DockerRuntimeError(f"standby bootstrap failed ({type(exc).__name__})") from None
         finally:
             if helper is not None:
                 try:
@@ -153,6 +178,7 @@ $pg_stand$;
                 except DockerException:
                     pass
         if exit_code != 0:
+            logs = Redactor(self.config.project_directory).text(logs)
             raise DockerRuntimeError(f"standby bootstrap container exited with {exit_code}\n{logs}")
 
     def _wait_for_recovery(self, standby: Any, timeout_seconds: float) -> None:
@@ -271,7 +297,7 @@ order by application_name
         output = self._psql(
             primary,
             """
-select slot_name, slot_type, database::text, active::text,
+select slot_name, slot_type, database::text, active::text, coalesce(plugin, ''),
        coalesce(active_pid::text, ''), coalesce(restart_lsn::text, ''),
        coalesce(confirmed_flush_lsn::text, ''),
        coalesce(pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(),
@@ -287,6 +313,7 @@ order by slot_name
                 "slot_type",
                 "database",
                 "active",
+                "plugin",
                 "active_pid",
                 "restart_lsn",
                 "confirmed_flush_lsn",
@@ -351,7 +378,10 @@ from pg_catalog.pg_stat_wal_receiver
             "coalesce(latest_end_lsn::text, ''), coalesce(latest_end_time::text, ''), "
             "coalesce(extract(epoch from (clock_timestamp() - latest_end_time))::bigint, 0)::text "
             "from pg_catalog.pg_stat_subscription "
-            f"where subname = {subscription_name} order by pid nulls last",
+            f"where subname = {subscription_name} and pid is not null "
+            "and subid in (select oid from pg_catalog.pg_subscription "
+            "where subdbid = (select oid from pg_database where datname=current_database())) "
+            "order by pid",
             database=self.config.postgres.database,
         )
         workers = self._pipe_rows(
@@ -374,7 +404,9 @@ from pg_catalog.pg_stat_wal_receiver
             "select r.srsubstate, count(*)::text "
             "from pg_catalog.pg_subscription_rel r "
             "join pg_catalog.pg_subscription s on s.oid = r.srsubid "
-            f"where s.subname = {subscription_name} group by r.srsubstate order by 1",
+            f"where s.subname = {subscription_name} "
+            "and s.subdbid = (select oid from pg_database where datname=current_database()) "
+            "group by r.srsubstate order by 1",
             database=self.config.postgres.database,
         )
         table_states = {
@@ -401,9 +433,10 @@ from pg_catalog.pg_stat_wal_receiver
         primary.reload()
         if primary.status != "running":
             raise DockerRuntimeError("primary container is not running")
+        if self.config.is_replicated or self.config.postgres.logical_decoding:
+            result["slots"] = self._replication_slots(primary)
         if self.config.is_replicated:
             result["physical"] = self._physical_replication_details(primary)
-            result["slots"] = self._replication_slots(primary)
             standby_config = self.config.standby
             if standby_config is None:
                 raise DockerRuntimeError("physical standby configuration is incomplete")
@@ -413,6 +446,7 @@ from pg_catalog.pg_stat_wal_receiver
                 if standby.status == "running":
                     result["wal_receiver"] = self._wal_receiver_details(standby)
         if self.config.has_logical_replica:
+            result["publication_ready"] = self._publication_ready(primary)
             logical_config = self.config.logical
             if logical_config is None:
                 raise DockerRuntimeError("logical replica configuration is incomplete")
@@ -450,6 +484,29 @@ from pg_catalog.pg_stat_wal_receiver
             + json.dumps(last_rows, sort_keys=True)
         )
 
+    def _set_sync_names(self, primary: Any, names: str, *, ensure_commit: bool = False) -> None:
+        self._psql(
+            primary,
+            "alter system set synchronous_standby_names = " + _sql_literal(names),
+            synchronous_commit_off=True,
+        )
+        if ensure_commit:
+            self._psql(
+                primary, "alter system set synchronous_commit = 'on'", synchronous_commit_off=True
+            )
+        if (
+            self._psql(primary, "select pg_catalog.pg_reload_conf()", synchronous_commit_off=True)
+            != "t"
+        ):
+            raise DockerRuntimeError("could not reload synchronous_standby_names")
+        deadline = time.monotonic() + 5
+        while self._psql(primary, "show synchronous_standby_names") != names or (
+            ensure_commit and self._psql(primary, "show synchronous_commit") != "on"
+        ):
+            if time.monotonic() > deadline:
+                raise DockerRuntimeError("synchronous replication settings did not take effect")
+            time.sleep(0.1)
+
     def _apply_replication_mode(self, primary: Any, timeout_seconds: float) -> dict[str, str]:
         replication = self.config.topology.replication
         if replication is None:
@@ -458,21 +515,7 @@ from pg_catalog.pg_stat_wal_receiver
         synchronous_names = (
             f"FIRST 1 ({replication.application_name})" if replication.mode == "sync" else ""
         )
-        self._psql(
-            primary,
-            "alter system set synchronous_standby_names = " + _sql_literal(synchronous_names),
-            synchronous_commit_off=True,
-        )
-        self._psql(
-            primary,
-            "alter system set synchronous_commit = 'on'",
-            synchronous_commit_off=True,
-        )
-        self._psql(
-            primary,
-            "select pg_catalog.pg_reload_conf()",
-            synchronous_commit_off=True,
-        )
+        self._set_sync_names(primary, synchronous_names, ensure_commit=True)
         expected = "sync" if replication.mode == "sync" else "async"
         return self._wait_for_replication(
             primary,
@@ -514,7 +557,9 @@ rm -f "$dump_file"
                 "PRIMARY_HOST": self.config.primary.container_name,
                 "POSTGRES_DB": self.config.postgres.database,
                 "POSTGRES_USER": self.config.postgres.superuser,
-                "POSTGRES_PASSWORD": self._superuser_password(),
+                "POSTGRES_PASSWORD": ""
+                if self.config.postgres.tls.enabled
+                else self._superuser_password(),
                 "PSQL_ERROR_MODE": psql_error_mode,
                 "PG_STAND_TLS_ENABLED": ("1" if self.config.postgres.tls.enabled else "0"),
                 "TLS_CA_FILE": TLS_CA_FILE,
@@ -564,28 +609,36 @@ rm -f "$dump_file"
             )
         return missing_before
 
-    def _ensure_all_tables_publication(self, primary: Any) -> None:
-        logical_replication = self.config.topology.logical_replication
-        if logical_replication is None:
+    def _publication_ready(self, primary: Any) -> bool | None:
+        publication = self.config.topology.logical_replication
+        if publication is None:
             raise DockerRuntimeError("logical publication requested without logical configuration")
-        publication_name = logical_replication.publication_name
-        state = self._psql(
+        required = "puballtables and pubinsert and pubupdate and pubdelete"
+        if self.config.postgres.version >= 11:
+            required += " and pubtruncate"
+        value = self._psql(
             primary,
-            "select puballtables::text from pg_catalog.pg_publication where pubname = "
-            + _sql_literal(publication_name),
+            f"select ({required}) from pg_catalog.pg_publication where pubname = "
+            + _sql_literal(publication.publication_name),
             database=self.config.postgres.database,
-            synchronous_commit_off=True,
         ).strip()
-        if not state:
+        return value == "t" if value else None
+
+    def _ensure_all_tables_publication(self, primary: Any, *, allow_create: bool) -> None:
+        ready = self._publication_ready(primary)
+        if ready is None and allow_create:
+            publication = self.config.topology.logical_replication
             self._psql(
                 primary,
-                f"create publication {_sql_identifier(publication_name)} for all tables",
+                f"create publication {_sql_identifier(publication.publication_name)} "
+                "for all tables",
                 database=self.config.postgres.database,
                 synchronous_commit_off=True,
             )
-        elif state != "true":
+        elif not ready:
             raise DockerRuntimeError(
-                f"publication {publication_name} exists but is not a FOR ALL TABLES publication"
+                "logical publication missing or incomplete, verify all tables and published "
+                "operations, then reconcile any missed changes before resuming"
             )
 
     def _logical_subscription_exists(self, logical: Any) -> bool:
@@ -594,33 +647,17 @@ rm -f "$dump_file"
             return False
         output = self._psql(
             logical,
-            "select count(*) from pg_catalog.pg_subscription where subname = "
-            + _sql_literal(logical_replication.subscription_name),
+            "select count(*) from pg_catalog.pg_subscription where "
+            "subdbid = (select oid from pg_database where datname=current_database()) "
+            "and subname = " + _sql_literal(logical_replication.subscription_name),
             database=self.config.postgres.database,
         )
         return output.strip() == "1"
 
-    def _create_or_refresh_subscription(self, logical: Any) -> None:
+    def _logical_conninfo(self) -> str:
         logical_replication = self.config.topology.logical_replication
         if logical_replication is None:
-            raise DockerRuntimeError("logical subscription requested without logical configuration")
-        subscription = _sql_identifier(logical_replication.subscription_name)
-        if self._logical_subscription_exists(logical):
-            self._psql(
-                logical,
-                f"alter subscription {subscription} enable",
-                database=self.config.postgres.database,
-                synchronous_commit_off=True,
-            )
-            self._psql(
-                logical,
-                f"alter subscription {subscription} refresh publication with "
-                f"(copy_data = {'true' if logical_replication.copy_data else 'false'})",
-                database=self.config.postgres.database,
-                synchronous_commit_off=True,
-            )
-            return
-
+            raise DockerRuntimeError("logical connection requested without logical configuration")
         conninfo_parts = [
             f"host={_conninfo_quote(self.config.primary.container_name)}",
             "port=5432",
@@ -638,8 +675,69 @@ rm -f "$dump_file"
                 ]
             )
         else:
-            conninfo_parts.append(f"password={_conninfo_quote(self._superuser_password())}")
-        conninfo = " ".join(conninfo_parts)
+            # pg_subscription.subconninfo is persistent. Store a path only.
+            pgdata, _ = postgres_data_paths(self.config.postgres.version)
+            passfile = f"{pgdata}/logical.pgpass"
+            conninfo_parts.append(f"passfile={_conninfo_quote(passfile)}")
+        return " ".join(conninfo_parts)
+
+    def _create_or_refresh_subscription(self, logical: Any) -> None:
+        logical_replication = self.config.topology.logical_replication
+        if logical_replication is None:
+            raise DockerRuntimeError("logical subscription requested without logical configuration")
+        subscription = _sql_identifier(logical_replication.subscription_name)
+        conninfo = self._logical_conninfo()
+        if not self.config.postgres.tls.enabled:
+            pgdata, _ = postgres_data_paths(self.config.postgres.version)
+            passfile = f"{pgdata}/logical.pgpass"
+            line = ":".join(
+                _pgpass_escape(item)
+                for item in (
+                    self.config.primary.container_name,
+                    "5432",
+                    self.config.postgres.database,
+                    self.config.postgres.superuser,
+                    self._superuser_password(),
+                )
+            )
+            self._exec(
+                logical,
+                [
+                    "/bin/sh",
+                    "-ceu",
+                    r"""
+umask 077
+temporary=$(mktemp "$PASSFILE.XXXXXX")
+printf '%s\n' "$PGPASS_LINE" > "$temporary"
+chown postgres:postgres "$temporary"
+mv -f "$temporary" "$PASSFILE"
+""",
+                ],
+                environment={"PGPASS_LINE": line, "PASSFILE": passfile},
+            )
+        if self._logical_subscription_exists(logical):
+            self._assert_subscription_identity(logical)
+            self._psql(
+                logical,
+                f"alter subscription {subscription} connection {_sql_literal(conninfo)}",
+                database=self.config.postgres.database,
+                synchronous_commit_off=True,
+            )
+            self._psql(
+                logical,
+                f"alter subscription {subscription} enable",
+                database=self.config.postgres.database,
+                synchronous_commit_off=True,
+            )
+            self._psql(
+                logical,
+                f"alter subscription {subscription} refresh publication with "
+                f"(copy_data = {'true' if logical_replication.copy_data else 'false'})",
+                database=self.config.postgres.database,
+                synchronous_commit_off=True,
+            )
+            return
+
         copy_data = "true" if logical_replication.copy_data else "false"
         sql = (
             f"create subscription {subscription} connection {_sql_literal(conninfo)} "
@@ -659,27 +757,66 @@ rm -f "$dump_file"
         if logical_replication is None:
             return {}
         subscription_name = _sql_literal(logical_replication.subscription_name)
-        worker_count = self._psql(
+        raw = self._psql(
             logical,
-            "select count(*) from pg_catalog.pg_stat_subscription "
-            f"where subname = {subscription_name} and pid is not null",
+            f"""
+            select row_to_json(q) from (
+              select current_database() as database, s.subname as subscription_name,
+                s.subenabled as enabled, s.subslotname as slot_name,
+                s.subconninfo = {_sql_literal(self._logical_conninfo())} as publisher_matches,
+                s.subpublications as publications,
+                (select count(*) from pg_catalog.pg_stat_subscription w
+                 where w.subid=s.oid and w.pid is not null and w.relid is null)
+                    as worker_count,
+                (select count(*) from pg_catalog.pg_subscription_rel r
+                 where r.srsubid=s.oid and r.srsubstate <> 'r') as pending_tables
+              from pg_catalog.pg_subscription s
+              where s.subname = {subscription_name}
+              and s.subdbid=(select oid from pg_database where datname=current_database())
+            ) q
+        """,
             database=self.config.postgres.database,
         )
-        pending_tables = self._psql(
-            logical,
-            "select count(*) from pg_catalog.pg_subscription_rel r "
-            "join pg_catalog.pg_subscription s on s.oid = r.srsubid "
-            f"where s.subname = {subscription_name} and r.srsubstate <> 'r'",
-            database=self.config.postgres.database,
+        state = (
+            json.loads(raw)
+            if raw
+            else {
+                "database": self.config.postgres.database,
+                "subscription_name": None,
+                "enabled": False,
+                "slot_name": None,
+                "publications": [],
+                "worker_count": 0,
+                "pending_tables": 0,
+            }
         )
-        return {
-            "database": self.config.postgres.database,
-            "publication_name": logical_replication.publication_name,
-            "subscription_name": logical_replication.subscription_name,
-            "slot_name": logical_replication.slot_name,
-            "worker_count": int(worker_count),
-            "pending_tables": int(pending_tables),
-        }
+        pubs = state["publications"]
+        state["publication_name"] = pubs[0] if len(pubs) == 1 else None
+        return state
+
+    def _subscription_matches(self, state: dict[str, Any]) -> bool:
+        expected = self.config.topology.logical_replication
+        return bool(
+            expected
+            and state.get("subscription_name") == expected.subscription_name
+            and state.get("slot_name") == expected.slot_name
+            and state.get("publications") == [expected.publication_name]
+        )
+
+    def _assert_subscription_identity(self, logical: Any) -> None:
+        if not self._subscription_matches(self._logical_replication_state(logical)):
+            raise DockerRuntimeError(
+                "subscription, slot or publication differs; inspect replication status"
+            )
+
+    def _logical_ready(self, state: dict[str, Any]) -> bool:
+        return bool(
+            self._subscription_matches(state)
+            and state.get("publisher_matches")
+            and state.get("enabled")
+            and state.get("worker_count", 0) > 0
+            and state.get("pending_tables") == 0
+        )
 
     def _wait_for_logical_replication(
         self,
@@ -690,7 +827,7 @@ rm -f "$dump_file"
         last_state: dict[str, Any] = {}
         while time.monotonic() < deadline:
             last_state = self._logical_replication_state(logical)
-            if last_state["worker_count"] > 0 and last_state["pending_tables"] == 0:
+            if self._logical_ready(last_state):
                 return last_state
             time.sleep(1.0)
         raise DockerRuntimeError(
@@ -705,9 +842,11 @@ rm -f "$dump_file"
         timeout_seconds: float,
     ) -> dict[str, Any]:
         subscription_exists = self._logical_subscription_exists(logical)
+        if subscription_exists:
+            self._assert_subscription_identity(logical)
+        self._ensure_all_tables_publication(primary, allow_create=not subscription_exists)
         if not subscription_exists:
             self._copy_schema_to_logical(logical)
-        self._ensure_all_tables_publication(primary)
         added_tables: list[str] = []
         if subscription_exists:
             added_tables = self._sync_missing_logical_schema(primary, logical)
@@ -716,10 +855,28 @@ rm -f "$dump_file"
         state["added_tables"] = added_tables
         return state
 
-    def _drop_logical_subscription(self, logical: Any) -> None:
+    def _managed_slot_matches(self, slot: dict[str, Any]) -> bool:
+        expected = self.config.topology.logical_replication
+        return bool(
+            expected
+            and slot["slot_name"] == expected.slot_name
+            and slot["slot_type"] == "logical"
+            and slot["plugin"] == "pgoutput"
+            and slot["database"] == self.config.postgres.database
+        )
+
+    def _drop_logical_subscription(self, primary: Any, logical: Any) -> None:
+        # DROP SUBSCRIPTION contacts the stored publisher. Never let a stale
+        # connection drop a slot elsewhere, or clear storage with an orphaned slot.
         logical_replication = self.config.topology.logical_replication
-        if logical_replication is None or not self._logical_subscription_exists(logical):
-            return
+        self._ensure_all_tables_publication(primary, allow_create=False)
+        state = self._logical_replication_state(logical)
+        if not self._subscription_matches(state) or not state.get("publisher_matches"):
+            raise DockerRuntimeError("refusing full sync: subscription or publisher differs")
+        if not any(self._managed_slot_matches(slot) for slot in self._replication_slots(primary)):
+            raise DockerRuntimeError(
+                "refusing full sync: expected logical slot missing or incompatible"
+            )
         self.output(f"DROP subscription={logical_replication.subscription_name}")
         self._psql(
             logical,
@@ -727,15 +884,13 @@ rm -f "$dump_file"
             database=self.config.postgres.database,
             synchronous_commit_off=True,
         )
-
-    def _clean_node_storage(self, node_name: str) -> None:
-        paths = self._node_storage(node_name)
-        paths.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.output(f"CLEAN node={node_name} storage={paths.root}")
-        self._run_storage_helper(
-            "find /pg-stand-storage -mindepth 1 -maxdepth 1 -exec rm -rf -- '{}' +",
-            volumes={str(paths.root): {"bind": STORAGE_ROOT, "mode": "rw"}},
-        )
+        if any(
+            s["slot_name"] == logical_replication.slot_name
+            for s in self._replication_slots(primary)
+        ):
+            raise DockerRuntimeError(
+                "logical slot still present after drop, subscriber storage retained"
+            )
 
     @serialized
     def logical_sync(
@@ -747,8 +902,7 @@ rm -f "$dump_file"
     ) -> dict[str, Any]:
         if not self.config.has_logical_replica or self.config.logical is None:
             raise DockerRuntimeError("this stand has no logical replica")
-        self._ping()
-        self._assert_up_configuration_is_applied()
+        self._check_node_operation()
         self._ensure_image()
         primary = self._owned_container(self.config.primary, "primary")
         logical = self._owned_container(self.config.logical, "logical")
@@ -760,13 +914,6 @@ rm -f "$dump_file"
             raise DockerRuntimeError("primary and logical containers must be running")
 
         if full:
-            self._drop_logical_subscription(logical)
-            self.output(f"STOP node=logical container={self.config.logical.container_name}")
-            logical.stop(timeout=stop_timeout_seconds)
-            self.output(f"REMOVE node=logical container={self.config.logical.container_name}")
-            logical.remove(force=False, v=True)
-            self._clean_node_storage("logical")
-            self._prepare_storage()
             network = self._find_owned_network(self.config.docker.network_name)
             if network is None:
                 raise DockerRuntimeError("managed stand network does not exist; run up")
@@ -777,17 +924,17 @@ rm -f "$dump_file"
                 expected_name=self.config.docker.network_name,
                 expected_kind="network",
             )
-            logical = self._ensure_database_container(
-                node_name="logical",
-                node=self.config.logical,
-                storage=self._node_storage("logical"),
-                network=network,
-                command=logical_postgres_command(self.config),
-            )
-            self._wait_for_postgres(logical, timeout_seconds)
-            self._ensure_node_parameters(logical, "logical", timeout_seconds)
-            self._ensure_diagnostic_extensions(logical)
+            self._check_clean_target()
+            self._drop_logical_subscription(primary, logical)
+            self.output(f"STOP node=logical container={self.config.logical.container_name}")
+            logical.stop(timeout=stop_timeout_seconds)
+            self.output(f"REMOVE node=logical container={self.config.logical.container_name}")
+            logical.remove(force=False, v=True)
+            self._clean_node_storage("logical")
+            self._prepare_storage()
+            logical = self._start_node("logical", self.config.logical, network, timeout_seconds)
 
         state = self._configure_logical_replication(primary, logical, timeout_seconds)
+        self._require_ready()
         state["mode"] = "full" if full else "incremental"
         return state
